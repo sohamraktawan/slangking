@@ -1,0 +1,7 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "slangking": "./src/slangking/studio.py:graph"
+  },
+  "env": ".env"
+}
