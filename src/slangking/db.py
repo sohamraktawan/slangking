@@ -15,9 +15,11 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     id          INTEGER PRIMARY KEY,
     provider    TEXT    NOT NULL,
     model       TEXT    NOT NULL,
-    purpose     TEXT    NOT NULL,
-    latency_ms  INTEGER NOT NULL,
-    created_at  TEXT    NOT NULL
+    purpose       TEXT    NOT NULL,
+    latency_ms    INTEGER NOT NULL,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,  -- includes any thinking tokens
+    created_at    TEXT    NOT NULL
 );
 
 -- Raw posts from every source. Not public: the safety filter runs before anything is shown.
@@ -49,6 +51,35 @@ CREATE TABLE IF NOT EXISTS api_usage (
     created_at     TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS api_usage_day ON api_usage (day, platform);
+
+-- Terms that passed the safety filter. Unsafe terms never get a row here.
+CREATE TABLE IF NOT EXISTS terms (
+    term          TEXT PRIMARY KEY,
+    status        TEXT NOT NULL,  -- 'candidate' for now; lifecycle states come in Stage 5
+    first_seen    TEXT NOT NULL,
+    last_seen     TEXT NOT NULL,
+    scout_reason  TEXT NOT NULL
+);
+
+-- Which posts use which term (only posts that passed the word list).
+CREATE TABLE IF NOT EXISTS term_posts (
+    term      TEXT NOT NULL REFERENCES terms (term),
+    platform  TEXT NOT NULL,
+    post_id   TEXT NOT NULL,
+    PRIMARY KEY (term, platform, post_id),
+    FOREIGN KEY (platform, post_id) REFERENCES posts (platform, id)
+);
+
+-- Every safety decision, safe or not. Training data for a future fine-tuned model.
+CREATE TABLE IF NOT EXISTS safety_checks (
+    id          INTEGER PRIMARY KEY,
+    term        TEXT    NOT NULL,
+    unsafe      INTEGER NOT NULL,  -- 0 or 1
+    category    TEXT    NOT NULL,
+    reason      TEXT    NOT NULL,
+    checked_by  TEXT    NOT NULL,  -- 'blocklist' or the model name
+    checked_at  TEXT    NOT NULL
+);
 """
 
 
@@ -76,11 +107,13 @@ def log_llm_call(
     purpose: str,
     latency_ms: int,
     created_at: str,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
 ) -> None:
     conn.execute(
-        "INSERT INTO llm_calls (provider, model, purpose, latency_ms, created_at)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (provider, model, purpose, latency_ms, created_at),
+        "INSERT INTO llm_calls (provider, model, purpose, latency_ms, input_tokens,"
+        " output_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (provider, model, purpose, latency_ms, input_tokens, output_tokens, created_at),
     )
     conn.commit()
 
@@ -168,4 +201,83 @@ def usage_summary(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row]:
         " SUM(est_cost_usd) AS cost FROM api_usage WHERE day = ?"
         " GROUP BY platform, community ORDER BY platform, community",
         (day.isoformat(),),
+    ).fetchall()
+
+
+def last_llm_call_id(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COALESCE(MAX(id), 0) FROM llm_calls").fetchone()[0]
+
+
+def llm_usage_since(conn: sqlite3.Connection, after_id: int) -> list[sqlite3.Row]:
+    """Calls and tokens per purpose for LLM calls logged after `after_id`."""
+    return conn.execute(
+        "SELECT purpose, COUNT(*) AS calls, SUM(input_tokens) AS input_tokens,"
+        " SUM(output_tokens) AS output_tokens FROM llm_calls WHERE id > ?"
+        " GROUP BY purpose ORDER BY purpose",
+        (after_id,),
+    ).fetchall()
+
+
+def posts_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    rows = conn.execute(
+        "SELECT platform, id, author_handle, text FROM posts WHERE collected_on = ?"
+        " ORDER BY platform, id",
+        (day.isoformat(),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def known_terms(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT term FROM terms")}
+
+
+def blocked_terms(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT DISTINCT term FROM safety_checks WHERE unsafe = 1")}
+
+
+def log_safety_check(
+    conn: sqlite3.Connection,
+    term: str,
+    unsafe: bool,
+    category: str,
+    reason: str,
+    checked_by: str,
+    checked_at: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO safety_checks (term, unsafe, category, reason, checked_by, checked_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (term, int(unsafe), category, reason, checked_by, checked_at),
+    )
+    conn.commit()
+
+
+def save_candidate(
+    conn: sqlite3.Connection, term: str, reason: str, day: date, posts: list[dict]
+) -> None:
+    """Insert a new candidate or refresh a known one, then link its example posts."""
+    conn.execute(
+        "INSERT INTO terms (term, status, first_seen, last_seen, scout_reason)"
+        " VALUES (?, 'candidate', ?, ?, ?)"
+        " ON CONFLICT (term) DO UPDATE SET last_seen = excluded.last_seen",
+        (term, day.isoformat(), day.isoformat(), reason),
+    )
+    conn.executemany(
+        "INSERT INTO term_posts (term, platform, post_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        [(term, p["platform"], p["id"]) for p in posts],
+    )
+    conn.commit()
+
+
+def candidates_seen_on(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row]:
+    """Candidates seen on `day`, with distinct authors and one example post."""
+    return conn.execute(
+        "SELECT t.term, t.first_seen, t.scout_reason,"
+        " COUNT(DISTINCT p.author_handle) AS authors, MIN(p.text) AS example"
+        " FROM terms t"
+        " JOIN term_posts tp ON tp.term = t.term"
+        " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+        " WHERE t.last_seen = ? AND p.collected_on = ?"
+        " GROUP BY t.term ORDER BY authors DESC",
+        (day.isoformat(), day.isoformat()),
     ).fetchall()

@@ -41,3 +41,16 @@ def test_blank_key_in_env_counts_as_missing(monkeypatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         get_chat_model(Settings(_env_file=None))
+
+
+def test_effort_is_sent_to_anthropic_only(make_settings: Callable[..., Settings]) -> None:
+    claude = get_chat_model(make_settings(anthropic_api_key="fake"), effort="low")
+    assert claude.output_config == {"effort": "low"}
+    gpt = get_chat_model(make_settings(llm_provider="openai", openai_api_key="fake"), effort="low")
+    assert isinstance(gpt, ChatOpenAI)  # no error: other providers just ignore effort
+
+
+def test_safety_model_override(make_settings: Callable[..., Settings]) -> None:
+    s = make_settings(safety_llm_provider="local", safety_llm_model="safety-slm")
+    assert (s.llm_provider, s.model_name) == ("anthropic", "claude-haiku-5-5")
+    assert (s.for_safety().llm_provider, s.for_safety().model_name) == ("local", "safety-slm")

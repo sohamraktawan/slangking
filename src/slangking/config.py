@@ -26,7 +26,6 @@ class Settings(BaseSettings):
     # --- LLM ---
     llm_provider: Provider = "anthropic"
     llm_model: str | None = None  # None = DEFAULT_MODELS[llm_provider]
-    llm_temperature: float | None = None  # None = provider default
     llm_base_url: str = "http://localhost:11434/v1"  # local server (Ollama's default)
     anthropic_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
@@ -38,12 +37,33 @@ class Settings(BaseSettings):
     x_cost_per_post: float = Field(default=0.0, ge=0)  # set from your X plan's pricing
     bluesky_daily_post_cap: int = Field(default=1000, ge=0)  # free, but stay polite
 
+    # --- Scout + safety (Stage 2) ---
+    scout_batch_size: int = Field(default=150, ge=1)  # posts per Scout LLM call
+    max_candidates_per_day: int = Field(default=30, ge=1)  # bounds Stage 3 cost
+    blocklist_path: Path = Path("config/blocklist.txt")
+    # Optional: a different model for the safety check (e.g. a fine-tuned local SLM later).
+    safety_llm_provider: Provider | None = None
+    safety_llm_model: str | None = None
+
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")
 
     @property
     def model_name(self) -> str:
         return self.llm_model or DEFAULT_MODELS[self.llm_provider]
+
+    def for_safety(self) -> "Settings":
+        """These settings, switched to the safety model if one is configured."""
+        if self.safety_llm_provider:
+            return self.model_copy(
+                update={
+                    "llm_provider": self.safety_llm_provider,
+                    "llm_model": self.safety_llm_model,
+                }
+            )
+        if self.safety_llm_model:
+            return self.model_copy(update={"llm_model": self.safety_llm_model})
+        return self
 
     @property
     def database(self) -> Path:

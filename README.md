@@ -6,7 +6,7 @@ most people do. It tracks each term's lifecycle and drops terms that never take 
 The headline metric is **lead time**: how many days before a term goes mainstream SlangKing
 flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
-**Status:** Stage 1 (Collector). Runs on generated mock posts until X keys are set up.
+**Status:** Stage 2 (Scout + safety filter). Runs on generated mock posts until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
@@ -48,6 +48,34 @@ for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 0 9 * * * cd /path/to/slangking && /opt/homebrew/bin/uv run slangking collect >> data/collect.log 2>&1
 ```
 
+## The daily pipeline
+
+```bash
+uv run slangking daily --date 2026-11-10       # collect -> scout -> safety (LangGraph)
+uv run slangking candidates --date 2026-11-10  # the clean candidate list for that day
+uv run slangking scout-eval --date 2026-11-10  # mock only: planted terms found by the Scout
+```
+
+```
+START -> collect -> scout -> safety -> END      (src/slangking/graph.py)
+```
+
+- **collect** (plain code): see above.
+- **scout** (one LLM step, not an agent): removes duplicate texts, sends posts to the LLM in
+  numbered batches, gets structured output (Pydantic), and keeps a term only if it really
+  appears in the posts it cites.
+- **safety** (word list + one LLM call per day): drops sexual content, slurs and hate terms.
+  Unsafe terms never reach the `terms` table, and example posts that match the word list
+  are never linked. Every decision is stored in `safety_checks` (future training data for a
+  fine-tuned safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
+
+Every LLM call's tokens are logged to `llm_calls`. Haiku runs at `effort: low` and with
+`json_schema` structured output, the cheaper of the two methods in our test.
+
+The word list in `config/blocklist.txt` is the English list from
+[LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
+(CC-BY-4.0).
+
 ## Switching models
 
 All LLM access goes through `get_chat_model()` in `src/slangking/llm.py`. Agent code never
@@ -81,5 +109,10 @@ src/slangking/
 ├── sources/        # Post model + Source interface; mock.py = fake posts
 ├── budget.py       # BudgetGuard: daily caps + usage log for every source call
 ├── collector.py    # daily collection (plain code, no LLM)
-└── cli.py          # init-db, ping, collect, usage
+├── schemas.py      # Pydantic shapes the LLM must answer in
+├── prompts.py      # system prompts
+├── scout.py        # Scout: finds candidate terms (one LLM step)
+├── safety.py       # word list + LLM safety check
+├── graph.py        # the daily LangGraph graph
+└── cli.py          # init-db, ping, collect, usage, daily, candidates, scout-eval
 ```

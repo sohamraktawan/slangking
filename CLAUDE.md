@@ -12,7 +12,7 @@ Full design: see `docs/DESIGN.md`. Read it before any bigger change.
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 1: Collector. Done with mock sources (`USE_MOCK_SOURCES=true`); still to do: real X and Bluesky clients (implement `Source` in `sources/`) once keys exist, and daily scheduling. Stage 0 is done. (Update this line as stages are completed.)
+Stage 3: Investigator agent. Stage 2 (Scout + safety) is done on mock data. Still open from Stage 1: real X and Bluesky clients (implement `Source` in `sources/`) once keys exist, and daily scheduling. Stage 2 open item: tune SCOUT_BATCH_SIZE on real posts (mock posts have too few distinct texts). (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+
@@ -25,7 +25,7 @@ Stage 1: Collector. Done with mock sources (`USE_MOCK_SOURCES=true`); still to d
 - pytest for tests
 
 ## Key rules
-- Not everything is an agent. Collector, safety filter and scoring are plain code. Only parts that make decisions (Investigator, Skeptic) are LangGraph agents.
+- Not everything is an agent. Collector and scoring are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Skeptic) are LangGraph agents.
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
-- Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms.
+- Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.
 - Agents get a per-term post budget and must decide when they have enough evidence.
