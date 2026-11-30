@@ -3,6 +3,7 @@
 SlangKing reads X and Bluesky every day, starting with AI Twitter plus general "what does X mean" searches, and flags rising slang terms, so users know them before the majority of people do. It tracks each term's lifecycle and discards terms that never take off.
 
 Full design: see `docs/DESIGN.md`. Read it before any bigger change.
+How the code is built: `docs/ARCHITECTURE.md`. Keep it up to date when a stage changes the architecture.
 
 ## How we work
 - Build in stages (see "Stages" in docs/DESIGN.md). Only work on the current stage unless asked.
@@ -12,7 +13,7 @@ Full design: see `docs/DESIGN.md`. Read it before any bigger change.
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 4: FastAPI + simple web page. Stage 3 (Investigator) is done on mock data; the Investigator reads no X yet (stored posts + Bluesky only). Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); check whether Investigator confidence scores are well calibrated (Stage 6 evals; mock usage posts are too repetitive to judge). (Update this line as stages are completed.)
+Stage 5: Skeptic, scoring, watchlist, Hunter, lifecycle. Stage 4 (FastAPI + web page) is done; Stage 3 (Investigator) is done on mock data; the Investigator reads no X yet (stored posts + Bluesky only). Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); check whether Investigator confidence scores are well calibrated (Stage 6 evals; mock usage posts are too repetitive to judge). (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+

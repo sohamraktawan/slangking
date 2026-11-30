@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SlangKing</title>
+<style>
+  :root {
+    --bg: #fafaf9; --card: #ffffff; --text: #1c1917; --muted: #78716c;
+    --line: #e7e5e4; --accent: #7c3aed; --accent-soft: #ede9fe;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1917; --card: #292524; --text: #f5f5f4; --muted: #a8a29e;
+      --line: #44403c; --accent: #a78bfa; --accent-soft: #3b2f5e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { margin: 0; font-size: 28px; }
+  .subtitle { color: var(--muted); margin: 4px 0 20px; }
+  .badge {
+    display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); vertical-align: middle; margin-left: 8px;
+  }
+  input[type=search] {
+    width: 100%; padding: 10px 14px; font: inherit; color: inherit; background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; margin-bottom: 16px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 12px; cursor: pointer;
+  }
+  .card:hover { border-color: var(--accent); }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .term { font-size: 20px; font-weight: 600; }
+  .conf { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .bar { display: inline-block; width: 60px; height: 6px; border-radius: 3px;
+         background: var(--line); vertical-align: middle; margin-left: 6px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .meaning { margin: 6px 0; }
+  .meta { font-size: 13px; color: var(--muted); }
+  .example { font-size: 14px; color: var(--muted); border-left: 3px solid var(--line);
+             padding-left: 10px; margin: 8px 0 0; }
+  .detail { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .detail h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
+               color: var(--muted); margin: 12px 0 4px; }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 70px; }
+  .chart > div { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; }
+  .chart-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SlangKing <span id="mode" class="badge" hidden>mock data</span></h1>
+  <p class="subtitle">Candidate slang terms with what they seem to mean. Not ranked yet:
+     the Skeptic and scoring come next, so some of these will turn out to be noise.</p>
+  <input id="search" type="search" placeholder="Search terms or meanings…">
+  <div id="list"></div>
+</main>
+
+<script>
+// All text is inserted with textContent, never innerHTML: post texts come from
+// strangers on the internet, and textContent can't run code they contain.
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function confidenceView(confidence) {
+  if (confidence == null) return el("span", "conf", "not investigated yet");
+  const wrap = el("span", "conf", `confidence ${Math.round(confidence * 100)}%`);
+  const bar = el("span", "bar");
+  const fill = el("span");
+  fill.style.width = `${Math.round(confidence * 100)}%`;
+  bar.append(fill);
+  wrap.append(bar);
+  return wrap;
+}
+
+function card(t) {
+  const node = el("div", "card");
+  const head = el("div", "row");
+  head.append(el("span", "term", t.term), confidenceView(t.confidence));
+  node.append(head);
+  if (t.meaning) node.append(el("p", "meaning", t.meaning));
+  node.append(el("div", "meta",
+    `seen on ${t.days_seen} day${t.days_seen === 1 ? "" : "s"} · ` +
+    `used by ${t.accounts} account${t.accounts === 1 ? "" : "s"} · first seen ${t.first_seen}`));
+  if (t.example) node.append(el("p", "example", t.example));
+  node.addEventListener("click", () => toggleDetail(node, t.term));
+  return node;
+}
+
+async function toggleDetail(node, term) {
+  const open = node.querySelector(".detail");
+  if (open) { open.remove(); return; }
+  const res = await fetch(`/api/terms/${encodeURIComponent(term)}`);
+  if (!res.ok) return;
+  const d = await res.json();
+  const box = el("div", "detail");
+  if (d.usage) box.append(el("h3", null, "How it's used"), el("p", null, d.usage));
+  if (d.evidence_note) box.append(el("h3", null, "Evidence"), el("p", "meta", d.evidence_note));
+  if (d.examples.length) {
+    box.append(el("h3", null, "Example posts"));
+    for (const text of d.examples) box.append(el("p", "example", text));
+  }
+  if (d.posts_per_day.length) {
+    box.append(el("h3", null, "Posts per day"));
+    const max = Math.max(...d.posts_per_day.map((p) => p.posts));
+    const chart = el("div", "chart");
+    for (const p of d.posts_per_day) {
+      const bar = el("div");
+      bar.style.height = `${(p.posts / max) * 100}%`;
+      bar.title = `${p.day}: ${p.posts} posts`;
+      chart.append(bar);
+    }
+    const labels = el("div", "chart-labels");
+    labels.append(el("span", null, d.posts_per_day[0].day),
+                  el("span", null, d.posts_per_day[d.posts_per_day.length - 1].day));
+    box.append(chart, labels);
+  }
+  node.append(box);
+}
+
+let terms = [];
+
+function render() {
+  const q = document.getElementById("search").value.trim().toLowerCase();
+  const shown = terms.filter((t) =>
+    t.term.includes(q) || (t.meaning || "").toLowerCase().includes(q));
+  const list = document.getElementById("list");
+  list.replaceChildren(...shown.map(card));
+  if (!shown.length) list.append(el("p", "empty", terms.length ? "No matches." : "No candidates yet."));
+}
+
+async function main() {
+  const health = await (await fetch("/api/health")).json();
+  document.getElementById("mode").hidden = !health.mock;
+  terms = await (await fetch("/api/terms")).json();
+  render();
+  document.getElementById("search").addEventListener("input", render);
+}
+
+main();
+</script>
+</body>
+</html>

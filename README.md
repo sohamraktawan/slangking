@@ -4,9 +4,10 @@ SlangKing reads X and Bluesky every day and flags rising slang terms, so you kno
 most people do. It tracks each term's lifecycle and drops terms that never take off.
 
 The headline metric is **lead time**: how many days before a term goes mainstream SlangKing
-flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md).
+flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md). How the code is built:
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-**Status:** Stage 3 (Investigator agent). Runs on generated mock posts until X keys are set up.
+**Status:** Stage 4 (web page). Runs on generated mock posts until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
@@ -92,6 +93,25 @@ The word list in `config/blocklist.txt` is the English list from
 [LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
 (CC-BY-4.0).
 
+## Web page
+
+```bash
+uv run slangking serve            # http://localhost:8000, API docs at /docs
+```
+
+A FastAPI app (`src/slangking/api.py`) with a read-only JSON API and one static page
+(`src/slangking/web/index.html`, plain HTML + JS):
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/terms` | every candidate: meaning, confidence, days seen, accounts, one example |
+| `GET /api/terms/{term}` | detail: usage, evidence note, examples, posts per day |
+| `GET /api/health` | `{"ok": true, "terms": N, "mock": true}` |
+
+The API opens SQLite read-only, exposes only terms that passed the safety filter, and
+never returns author handles (counts only). The page inserts all text with `textContent`,
+so post text can never run as code. Candidates are not ranked yet (Stage 5).
+
 ## Switching models
 
 All LLM access goes through `get_chat_model()` in `src/slangking/llm.py`. Agent code never
@@ -132,6 +152,8 @@ src/slangking/
 ├── investigator.py        # Investigator agent (hand-built LangGraph loop)
 ├── investigator_tools.py  # its tools + per-term evidence/budget tracker
 ├── graph.py        # the daily LangGraph graph
+├── api.py          # FastAPI: read-only JSON API + serves the page
+├── web/index.html  # the web page (plain HTML + JS)
 └── cli.py          # init-db, ping, collect, usage, daily, candidates,
-                    #   scout-eval, investigate, investigations
+                    #   scout-eval, investigate, investigations, serve
 ```

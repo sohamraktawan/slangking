@@ -214,6 +214,19 @@ def investigations(day: DayOpt = None) -> None:
         typer.echo("  none")
 
 
+@app.command()
+def serve(port: Annotated[int, typer.Option(help="Port to listen on.")] = 8000) -> None:
+    """Start the web page and JSON API (read-only) at http://localhost:PORT."""
+    import uvicorn
+
+    from slangking.api import create_app
+
+    settings = get_settings()
+    db.connect(settings.database).close()  # make sure the database and tables exist
+    typer.echo(f"SlangKing on http://localhost:{port}  (API docs: /docs)")
+    uvicorn.run(create_app(settings.database, mock=settings.use_mock_sources), port=port)
+
+
 @app.command("scout-eval")
 def scout_eval(
     day: DayOpt = None,

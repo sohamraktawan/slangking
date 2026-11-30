@@ -399,14 +399,100 @@ def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
     out = []
     for r in rows:
         item = dict(r)
-        keys = json.loads(item["example_posts"])
-        item["examples"] = []
-        for key in keys:
-            platform, post_id = key.split(":", 1)
-            post = conn.execute(
-                "SELECT text FROM posts WHERE platform = ? AND id = ?", (platform, post_id)
-            ).fetchone()
-            if post:
-                item["examples"].append(post["text"])
+        item["examples"] = _texts(conn, json.loads(item["example_posts"]))
         out.append(item)
     return out
+
+
+# --- Read-only queries for the web API. Only safe data: terms that passed the safety
+# --- filter, their investigations, and example posts that passed the word list.
+# --- Never author handles (we return counts, not who).
+
+_TERM_STATS = (
+    "SELECT t.term, t.first_seen, t.last_seen,"
+    " COUNT(DISTINCT p.collected_on) AS days_seen,"
+    " COUNT(DISTINCT p.author_handle) AS accounts"
+    " FROM terms t"
+    " LEFT JOIN term_posts tp ON tp.term = t.term"
+    " LEFT JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+)
+
+
+def term_summaries(conn: sqlite3.Connection) -> list[dict]:
+    """Every candidate term with its stats and latest investigation (if any)."""
+    rows = conn.execute(_TERM_STATS + " GROUP BY t.term").fetchall()
+    latest = _latest_investigations(conn)
+    out = []
+    for r in rows:
+        item = _with_investigation(conn, dict(r), latest.get(r["term"]))
+        item["example"] = item.pop("examples")[0] if item["examples"] else None
+        out.append(item)
+    out.sort(key=lambda t: (t["last_seen"], t["accounts"]), reverse=True)
+    return out
+
+
+def term_detail(conn: sqlite3.Connection, term: str, max_examples: int = 5) -> dict | None:
+    row = conn.execute(_TERM_STATS + " WHERE t.term = ? GROUP BY t.term", (term,)).fetchone()
+    if row is None:
+        return None
+    item = _with_investigation(conn, dict(row), _latest_investigations(conn).get(term))
+    # Top up the investigation's examples with other linked posts, all distinct texts.
+    more = conn.execute(
+        "SELECT DISTINCT p.text FROM term_posts tp"
+        " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+        " WHERE tp.term = ? ORDER BY p.collected_on DESC LIMIT 50",
+        (term,),
+    ).fetchall()
+    for r in more:
+        if len(item["examples"]) >= max_examples:
+            break
+        if r["text"] not in item["examples"]:
+            item["examples"].append(r["text"])
+    item["posts_per_day"] = [
+        {"day": r["day"], "posts": r["posts"]}
+        for r in conn.execute(
+            "SELECT p.collected_on AS day, COUNT(*) AS posts FROM term_posts tp"
+            " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+            " WHERE tp.term = ? GROUP BY p.collected_on ORDER BY p.collected_on",
+            (term,),
+        )
+    ]
+    return item
+
+
+def _latest_investigations(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    rows = conn.execute(
+        "SELECT * FROM investigations i"
+        " WHERE id = (SELECT MAX(id) FROM investigations WHERE term = i.term)"
+    ).fetchall()
+    return {r["term"]: r for r in rows}
+
+
+def _with_investigation(conn, item: dict, inv: sqlite3.Row | None) -> dict:
+    """Add the investigation's fields (or None if the term isn't investigated yet)."""
+    item["meaning"] = inv["meaning"] if inv else None
+    item["usage"] = inv["usage"] if inv else None
+    item["confidence"] = inv["confidence"] if inv else None
+    item["evidence_note"] = inv["evidence_note"] if inv else None
+    item["examples"] = _texts(conn, json.loads(inv["example_posts"])) if inv else []
+    if not item["examples"]:  # not investigated: fall back to one linked post
+        row = conn.execute(
+            "SELECT MIN(p.text) FROM term_posts tp"
+            " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id WHERE tp.term = ?",
+            (item["term"],),
+        ).fetchone()
+        item["examples"] = [row[0]] if row[0] else []
+    return item
+
+
+def _texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
+    """Post texts for "platform:id" keys, skipping missing posts and repeated texts."""
+    texts: list[str] = []
+    for key in keys:
+        platform, post_id = key.split(":", 1)
+        row = conn.execute(
+            "SELECT text FROM posts WHERE platform = ? AND id = ?", (platform, post_id)
+        ).fetchone()
+        if row and row["text"] not in texts:
+            texts.append(row["text"])
+    return texts
