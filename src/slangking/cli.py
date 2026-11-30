@@ -1,149 +1,113 @@
-"""Command-line interface. Run `slangking daily` once a day (cron / launchd)."""
+"""Command-line interface: `uv run slangking --help`."""
 
+import time
 from datetime import UTC, date, datetime
 from typing import Annotated
 
 import typer
-from langchain_core.messages import HumanMessage
-from rich.console import Console
-from rich.table import Table
 
-from slangking.config import Settings, get_settings
-from slangking.schemas import TermStatus
-from slangking.store import Store
+from slangking import db
+from slangking.budget import BudgetGuard
+from slangking.collector import collect as run_collector
+from slangking.communities import load_communities
+from slangking.config import Provider, Settings, get_settings
+from slangking.llm import get_chat_model
+from slangking.sources.mock import MockSource
 
-app = typer.Typer(
-    help="SlangKing: reads X daily and flags rising slang before it goes mainstream.",
-    no_args_is_help=True,
-)
-console = Console()
-
-MockOpt = Annotated[bool, typer.Option(help="Use bundled sample posts + simulated volumes.")]
+app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
 
-def _settings(**overrides) -> Settings:
-    return get_settings().model_copy(update={k: v for k, v in overrides.items() if v})
-
-
-def _today() -> date:
-    return datetime.now(UTC).date()
+@app.command("init-db")
+def init_db() -> None:
+    """Create the SQLite database and its tables."""
+    path = get_settings().database
+    db.connect(path).close()
+    typer.echo(f"Database ready at {path}")
 
 
 @app.command()
-def daily(
-    focus: Annotated[str | None, typer.Option(help="Steer discovery, e.g. 'gaming'.")] = None,
-    discover: Annotated[
-        bool, typer.Option(help="Run the discovery agent (uses the LLM + X search).")
-    ] = True,
-    run_date: Annotated[
-        str | None, typer.Option("--date", help="YYYY-MM-DD (mock mode only).")
-    ] = None,
-    provider: Annotated[str | None, typer.Option(help="anthropic | openai")] = None,
-    model: Annotated[str | None, typer.Option(help="Override the model name.")] = None,
-    mock: MockOpt = False,
+def ping(
+    provider: Annotated[Provider | None, typer.Option(help="Override LLM_PROVIDER.")] = None,
+    model: Annotated[str | None, typer.Option(help="Override LLM_MODEL.")] = None,
 ) -> None:
-    """Discover new slang, measure the watchlist, and flag rising terms."""
-    from slangking.graph import build_graph
+    """Send one short message to the configured LLM to check it works."""
+    settings = get_settings()
+    overrides = {"llm_provider": provider, "llm_model": model}
+    settings = settings.model_copy(update={k: v for k, v in overrides.items() if v})
 
-    s = _settings(llm_provider=provider, llm_model=model, x_use_mock=mock)
-    if run_date and not s.x_use_mock:
-        raise typer.BadParameter("--date only works with --mock (X counts cover the last 7 days).")
-    as_of = date.fromisoformat(run_date) if run_date else _today()
+    llm = get_chat_model(settings)
+    start = time.perf_counter()
+    reply = llm.invoke("Reply with the word OK.")
+    latency_ms = round((time.perf_counter() - start) * 1000)
 
-    store = Store(s.database)
-    brain = f"{s.llm_provider}/{s.model_name}" if discover else "off"
-    console.print(
-        f"[dim]{as_of} · brain: {brain} · source: {'mock' if s.x_use_mock else 'X API'}[/dim]"
+    typer.echo(f"{settings.llm_provider} / {settings.model_name} ({latency_ms} ms)")
+    typer.echo(reply.text)
+
+    conn = db.connect(settings.database)
+    db.log_llm_call(
+        conn,
+        provider=settings.llm_provider,
+        model=settings.model_name,
+        purpose="ping",
+        latency_ms=latency_ms,
+        created_at=datetime.now(UTC).isoformat(),
     )
-    graph = build_graph(s, store=store)
-    with console.status("SlangKing is reading X..."):
-        result = graph.invoke(
-            {
-                "as_of": as_of,
-                "discover": discover,
-                "focus": focus,
-                "messages": [HumanMessage("Run today's slang discovery.")],
-            }
-        )
+    conn.close()
 
-    new = result.get("decoded") or []
-    signals = result.get("signals") or []
-    console.print(
-        f"{len(result.get('posts') or [])} posts read · {len(new)} new terms · "
-        f"{len(signals)} terms measured"
-    )
-    for sig in signals:
-        if sig.newly_flagged:
-            console.print(f"🚩 [bold green]RISING[/] {sig.term}  ({sig.growth:.1f}x)")
-        if sig.newly_mainstream:
-            console.print(f"📣 [bold]MAINSTREAM[/] {sig.term}")
-    _print_rising(store)
-    _print_stats(store)
+
+DayOpt = Annotated[
+    datetime | None, typer.Option("--date", formats=["%Y-%m-%d"], help="Default: today (UTC).")
+]
+
+
+def _day(value: datetime | None) -> date:
+    return value.date() if value else datetime.now(UTC).date()
 
 
 @app.command()
-def rising(mock: MockOpt = False) -> None:
-    """Show terms currently flagged as rising."""
-    _print_rising(Store(_settings(x_use_mock=mock).database))
+def collect(day: DayOpt = None) -> None:
+    """Read today's posts for every community in config/communities.yaml."""
+    settings = get_settings()
+    d = _day(day)
+    conn = db.connect(settings.database)
+    x, bluesky = _sources(settings, conn)
+    results = run_collector(conn, d, load_communities(settings.communities_path), x, bluesky)
+    conn.close()
+
+    mode = "mock" if settings.use_mock_sources else "live"
+    typer.echo(f"Collected {d} ({mode}):")
+    for r in results:
+        typer.echo(f"  {r.community:<20} read {r.posts_read:>4}   new {r.new_posts:>4}")
 
 
 @app.command()
-def stats(mock: MockOpt = False) -> None:
-    """How early does SlangKing catch slang? (lead time before mainstream)"""
-    _print_stats(Store(_settings(x_use_mock=mock).database))
+def usage(day: DayOpt = None) -> None:
+    """Posts read and estimated cost per platform and community."""
+    settings = get_settings()
+    d = _day(day)
+    conn = db.connect(settings.database)
+    rows = db.usage_summary(conn, d)
+    conn.close()
 
-
-@app.command()
-def term(word: str, mock: MockOpt = False) -> None:
-    """Look up a tracked term."""
-    rec = Store(_settings(x_use_mock=mock).database).get(word.strip().lower())
-    if rec is None:
-        console.print(f"[yellow]'{word}' is not tracked yet.[/yellow]")
-        raise typer.Exit(1)
-    console.print_json(rec.model_dump_json())
-
-
-@app.command()
-def search(query: str, mock: MockOpt = False) -> None:
-    """Call the X search tool directly (handy for checking your X credentials)."""
-    from slangking.tools import make_x_search_tool
-
-    console.print_json(make_x_search_tool(_settings(x_use_mock=mock)).invoke({"query": query}))
-
-
-def _print_rising(store: Store) -> None:
-    rows = store.by_status(TermStatus.RISING)
-    if not rows:
-        console.print("[dim]No terms rising right now.[/dim]")
-        return
-    table = Table(title="🚩 Rising now", show_lines=True)
-    for col in ("Term", "Meaning", "Vibe", "Growth", "Daily posts", "Flagged"):
-        table.add_column(col)
+    typer.echo(f"Usage on {d}:")
     for r in rows:
-        table.add_row(
-            f"[bold]{r.term}[/bold]",
-            r.meaning or "",
-            r.vibe or "",
-            f"{r.last_growth or 0:.1f}x",
-            f"{r.last_volume or 0:,.0f}",
-            str(r.first_flagged),
+        typer.echo(
+            f"  {r['platform']:<8} {r['community']:<20} calls {r['calls']:>3}"
+            f"   posts {r['posts']:>4}   ${r['cost']:.4f}"
         )
-    console.print(table)
+    if not rows:
+        typer.echo("  nothing read")
 
 
-def _print_stats(store: Store) -> None:
-    st = store.lead_time_stats()
-    if st.avg_lead_days is None:
-        console.print(
-            f"[dim]Lead time: not enough history yet ({st.flagged} flagged, "
-            f"0 gone mainstream).[/dim]"
+def _sources(settings: Settings, conn) -> tuple[BudgetGuard, BudgetGuard]:
+    """X and Bluesky sources, each wrapped in its budget guard."""
+    if not settings.use_mock_sources:
+        raise typer.BadParameter(
+            "Real X/Bluesky clients aren't built yet. Set USE_MOCK_SOURCES=true."
         )
-        return
-    console.print(
-        f"👑 SlangKing flags terms on average [bold]{st.avg_lead_days} days[/bold] before they "
-        f"go mainstream (median {st.median_lead_days}; {st.went_mainstream}/{st.flagged} "
-        f"flagged terms went mainstream, hit rate {st.hit_rate:.0%})."
-    )
+    x = BudgetGuard(MockSource("x"), conn, settings.x_daily_post_cap, settings.x_cost_per_post)
+    bluesky = BudgetGuard(MockSource("bluesky"), conn, settings.bluesky_daily_post_cap, 0.0)
+    return x, bluesky
 
 
 if __name__ == "__main__":

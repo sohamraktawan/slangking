@@ -1,11 +1,10 @@
 [project]
 name = "slangking"
 version = "0.1.0"
-description = "Reads X daily and flags rising slang before it goes mainstream. LangGraph + LangChain agent."
+description = "Flags rising slang on X and Bluesky before it goes mainstream. LangGraph agents."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "httpx>=0.29.0",
     "langchain>=1.5.2",
     "langchain-anthropic>=1.7.13",
     "langchain-core>=1.8.5",
@@ -13,7 +12,7 @@ dependencies = [
     "langgraph>=1.2.24",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.3",
-    "rich>=15.0.0",
+    "pyyaml>=6.0.4",
     "typer>=0.29.3",
 ]
 

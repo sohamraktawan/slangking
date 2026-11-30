@@ -1282,7 +1282,6 @@ name = "slangking"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "httpx" },
     { name = "langchain" },
     { name = "langchain-anthropic" },
     { name = "langchain-core" },
@@ -1290,7 +1289,7 @@ dependencies = [
     { name = "langgraph" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
-    { name = "rich" },
+    { name = "pyyaml" },
     { name = "typer" },
 ]
 
@@ -1302,7 +1301,6 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", specifier = ">=0.29.0" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-anthropic", specifier = ">=1.7.13" },
     { name = "langchain-core", specifier = ">=1.8.5" },
@@ -1310,7 +1308,7 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.2.24" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
-    { name = "rich", specifier = ">=15.0.0" },
+    { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "typer", specifier = ">=0.29.3" },
 ]
 

@@ -1,99 +1,69 @@
 # 👑 SlangKing
 
-**SlangKing reads X every day and flags rising slang terms so you know them before most
-people do. On average it catches a term _N_ days before it goes mainstream.**
+SlangKing reads X and Bluesky every day and flags rising slang terms, so you know them before
+most people do. It tracks each term's lifecycle and drops terms that never take off.
 
-_N_ is measured, not claimed. Every term SlangKing flags is tracked until it crosses the
-mainstream threshold, and `slangking stats` reports the real average lead time and hit rate.
+The headline metric is **lead time**: how many days before a term goes mainstream SlangKing
+flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
-Built with **LangGraph** (agent orchestration) and **LangChain** (X tool, prompts, structured
-output, model abstraction). The agent can use **Claude** or **OpenAI**, switchable with one env var.
-
-## How it works
-
-```
-START ─┬─> scout ⇄ tools ─> collect ─> extract ─> decode ─┬─> measure ─> detect ─> END
-       │   discovery agent (LLM + X search tool)           │   tracking (X volumes + rules)
-       └──────────────── --no-discover ────────────────────┘
-```
-
-**Discover (agentic, LLM):**
-
-| Node | What it does |
-|---|---|
-| `scout` | LLM agent writes X search queries hunting emerging slang and calls the tool |
-| `tools` | LangGraph `ToolNode` running the LangChain `search_x_posts` tool (X API v2 recent search) |
-| `collect` | Merges and de-duplicates posts from every search |
-| `extract` | Structured-output LLM pulls slang terms; already-known terms are skipped |
-| `decode` | Structured-output LLM defines each new term and adds it to the watchlist |
-
-**Track (deterministic, no LLM):**
-
-| Node | What it does |
-|---|---|
-| `measure` | X API v2 **counts** endpoint gives daily post volume per watched term (6 complete days) |
-| `detect` | Classifies each term and records state transitions in SQLite |
-
-**Term lifecycle:** `tracking → rising → mainstream`
-
-- **Rising** 🚩: recent 3-day avg volume ≥ 2× the days before, ≥ 20 posts/day, still below the
-  mainstream line. The first flag date is recorded once and never moves.
-- **Mainstream** 📣: recent avg ≥ 2,000 posts/day. This is final: the term leaves the watchlist.
-- **Lead time** = `mainstream_at − first_flagged`. Terms that are already mainstream when first
-  discovered never count as catches, so the metric can't be inflated.
-
-All thresholds are configurable in `.env`. "Mainstream" is currently measured as X volume.
-Other signals (Google Trends, news mentions) could be added in `detector.py`.
+**Status:** Stage 1 (Collector). Runs on generated mock posts until X keys are set up.
+The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
 
 ```bash
 uv sync
-cp .env.example .env     # add ANTHROPIC_API_KEY or OPENAI_API_KEY, and X_BEARER_TOKEN
+cp .env.example .env     # set LLM_PROVIDER and the matching API key
+uv run slangking init-db # creates data/slangking.db
+uv run slangking ping    # one test message to the configured LLM
 ```
 
-## Usage
+## Collecting posts
+
+Communities to read live in [`config/communities.yaml`](config/communities.yaml). Each has its
+own daily post budget; adding a community is a config change only.
 
 ```bash
-uv run slangking daily                     # the daily job: discover + measure + flag
-uv run slangking daily --focus gaming      # steer discovery
-uv run slangking daily --no-discover       # re-measure only (no LLM cost)
-uv run slangking rising                    # what's rising right now
-uv run slangking stats                     # average lead time before mainstream
-uv run slangking term "aura farming"       # one term's record
-uv run slangking search '"no cap" lang:en' # test X credentials
+uv run slangking collect                     # read today's posts
+uv run slangking collect --date 2026-11-15   # replay a past day (mock mode)
+uv run slangking usage                       # posts read and estimated cost today
 ```
 
-Run it daily with cron (`crontab -e`):
+Every source call goes through `BudgetGuard` (`src/slangking/budget.py`), which enforces the
+daily caps and logs each call to the `api_usage` table. Running `collect` twice on one day
+reads nothing extra.
 
-```
-0 9 * * * cd /path/to/slangking && /opt/homebrew/bin/uv run slangking daily >> data/daily.log 2>&1
-```
-
-### Try it offline (mock mode)
-
-Mock mode uses sample posts and simulated volumes in a separate DB (`data/slangking.mock.db`),
-and lets you replay dates:
+**Mock mode** (`USE_MOCK_SOURCES=true`, the default) generates deterministic fake posts in
+`data/slangking.mock.db`: invented slang that rises day by day, one term that fizzles, and
+decoys (a typo, a brand name, one person's catchphrase, a bot campaign, a mainstream word).
+See `src/slangking/sources/mock.py`. Build a month of history:
 
 ```bash
-uv run slangking daily --mock --date 2026-11-24          # discovery (needs an LLM key)
-for d in 25 26 27 28 29 30; do uv run slangking daily --mock --no-discover --date 2026-11-$d; done
-uv run slangking stats --mock
+for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 ```
 
-### LangGraph Studio
+**Run it daily** with cron (`crontab -e`):
+
+```
+0 9 * * * cd /path/to/slangking && /opt/homebrew/bin/uv run slangking collect >> data/collect.log 2>&1
+```
+
+## Switching models
+
+All LLM access goes through `get_chat_model()` in `src/slangking/llm.py`. Agent code never
+names a provider, so switching is one setting in `.env`:
+
+| `LLM_PROVIDER` | Needs | Default model |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
+| `openai` | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| `local` | an OpenAI-compatible server at `LLM_BASE_URL` (Ollama by default) | `llama3.2` |
+
+Set `LLM_MODEL` to override the model. You can also try one without editing `.env`:
 
 ```bash
-uvx --from "langgraph-cli[inmem]" langgraph dev
+uv run slangking ping --model claude-sonnet-5-5   # e.g. try a stronger model once
 ```
-
-## X API notes
-
-- Discovery uses `GET /2/tweets/search/recent`. Tracking uses `GET /2/tweets/counts/recent`.
-  Check that your X developer access level includes **both** endpoints.
-- Both only reach back 7 days, so SlangKing builds its own history by running daily.
-- Each daily run makes up to `MAX_TRACKED_TERMS` counts calls. Rate limits (429) stop
-  measurement early without failing the run.
 
 ## Development
 
@@ -104,15 +74,12 @@ uv run ruff check . && uv run ruff format .
 
 ```
 src/slangking/
-├── config.py        # pydantic-settings, reads .env
-├── llm.py           # Claude/OpenAI via LangChain init_chat_model
-├── schemas.py       # Post, DecodedSlang, TermStatus, TermSignal, LeadTimeStats
-├── prompts.py       # LangChain prompt templates
-├── detector.py      # pure trend logic + lead-time stats
-├── store.py         # SQLite: terms, daily_counts, runs
-├── tools/x_api.py   # X API client, LangChain search tool, volume counter
-├── tools/mock.py    # offline posts + simulated volumes
-├── graph/           # LangGraph state, nodes, builder
-├── studio.py        # graph export for langgraph.json
-└── cli.py           # Typer CLI
+├── config.py       # settings from .env (pydantic-settings)
+├── llm.py          # the only file that knows about LLM providers
+├── db.py           # SQLite connection, schema and queries
+├── communities.py  # loads config/communities.yaml
+├── sources/        # Post model + Source interface; mock.py = fake posts
+├── budget.py       # BudgetGuard: daily caps + usage log for every source call
+├── collector.py    # daily collection (plain code, no LLM)
+└── cli.py          # init-db, ping, collect, usage
 ```
