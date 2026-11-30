@@ -30,3 +30,11 @@ class Source(Protocol):
     def user_posts(self, handle: str, limit: int, day: date) -> list[Post]:
         """Up to `limit` posts by `handle`, posted on `day`."""
         ...
+
+    def search_term(self, term: str, limit: int, day: date, questions: bool = False) -> list[Post]:
+        """Posts containing `term` on `day`. questions=True: posts asking what it means."""
+        ...
+
+    def replies(self, post_id: str, post_text: str, limit: int, day: date) -> list[Post]:
+        """Replies to one post. (`post_text` is only used by the mock; real clients use the id.)"""
+        ...

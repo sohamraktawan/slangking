@@ -32,3 +32,13 @@ def test_every_call_is_logged_with_cost() -> None:
     assert row["query"] == "mock_ai_founder"
     assert row["posts_returned"] == 40
     assert row["est_cost_usd"] == 40 * 0.005
+
+
+def test_term_search_and_replies_go_through_the_guard() -> None:
+    conn = db.connect(":memory:")
+    guard = BudgetGuard(MockSource("bluesky"), conn, daily_cap=5, cost_per_post=0.0)
+    assert len(guard.search_term("context goblin", 50, DAY, "investigator")) <= 5
+    guard.replies("p1", "context goblin", 50, DAY, "investigator")
+    assert db.posts_read(conn, DAY, platform="bluesky") <= 5
+    endpoints = {r[0] for r in conn.execute("SELECT endpoint FROM api_usage")}
+    assert endpoints <= {"search_term", "replies"}

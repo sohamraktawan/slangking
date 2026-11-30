@@ -140,6 +140,26 @@ CONFUSION_TEMPLATES = (
 )
 KNOWN_WORDS = ("LGTM", "SOTA", "RLHF", "MoE", "YOLO run")  # already-known words people ask about
 
+# --- For the Investigator's tools: term searches and replies --------------------------------
+PLANTED_BY_TERM = {t.term: t for t in PLANTED_TERMS}
+# decoy term -> (post texts, posts per day, fixed author or BOT_PREFIX or None = random)
+DECOYS: dict[str, tuple[tuple[str, ...], int, str | None]] = {
+    "halucinating": (TYPO_POSTS, 4, None),
+    "quillmesh": (BRAND_POSTS, 6, None),
+    "rizz": (MAINSTREAM_POSTS, 1000, None),
+    "absolutely tensored": (CATCHPHRASE_POSTS, 2, CATCHPHRASE_AUTHOR),
+    "gptcoin": ((BOT_POST,), 30, BOT_PREFIX),
+}
+DECOY_NOTES = {  # answer key for decoys
+    "halucinating": "decoy: a typo of 'hallucinating'",
+    "quillmesh": "decoy: a (fictional) product name",
+    "rizz": "decoy: already mainstream (charisma)",
+    "absolutely tensored": "decoy: one person's catchphrase",
+    "gptcoin": "decoy: a bot spam campaign",
+}
+EXPLAIN_REPLIES = ("it means {m}", "{t} = {m}", "basically {m} lol", "for the confused: {m}")
+NOISE_REPLIES = ("lmao", "this is me", "real", "😂😂", "ok this is funny", "ratio")
+
 ADJECTIVES = ("quiet", "lazy", "neural", "sparse", "dense", "tiny", "async", "cosmic", "rapid")
 NOUNS = ("gradient", "tensor", "kernel", "token", "agent", "prompt", "vector", "cache", "pixel")
 
@@ -170,6 +190,52 @@ class MockSource:
             _, text = self._timeline_post(rng, early, decoys=False)
             posts.append(self._post(rng, day, f"user|{handle}|{i}", handle, text))
         return posts
+
+    def search_term(self, term: str, limit: int, day: date, questions: bool = False) -> list[Post]:
+        term = term.lower().strip()
+        rng = random.Random(f"{self.platform}|{day}|term|{term}|{questions}")
+        eff = day - timedelta(days=self.lag_days)
+        planted = PLANTED_BY_TERM.get(term)
+        known = term in DECOYS or term in (w.lower() for w in KNOWN_WORDS)
+        items: list[tuple[str, str]] = []  # (author, text)
+
+        if questions:
+            n = int(planted.strength(eff) * 100) if planted else (3 if known else 0)
+            for _ in range(min(n, limit)):
+                items.append((_random_handle(rng), rng.choice(CONFUSION_TEMPLATES).format(t=term)))
+        elif planted:
+            n = round(planted.strength(eff) * 300)  # volume follows the term's growth
+            for _ in range(min(n, limit)):
+                author = _handle(f"{term}|{rng.randrange(planted.adopters(eff))}")
+                items.append((author, rng.choice(planted.examples).format(t=term)))
+        elif term in DECOYS:
+            texts, n, who = DECOYS[term]
+            for _ in range(min(n, limit)):
+                if who == BOT_PREFIX:
+                    author = f"{BOT_PREFIX}{rng.randrange(50)}"
+                else:
+                    author = who or _random_handle(rng)
+                items.append((author, rng.choice(texts)))
+
+        key = f"term|{term}|{questions}"
+        return [self._post(rng, day, f"{key}|{i}", a, text) for i, (a, text) in enumerate(items)]
+
+    def replies(self, post_id: str, post_text: str, limit: int, day: date) -> list[Post]:
+        rng = random.Random(f"{self.platform}|replies|{post_id}")
+        text = post_text.lower()
+        planted = next((t for t in PLANTED_TERMS if t.term in text), None)
+        out = []
+        for i in range(min(limit, rng.randint(2, 6))):
+            if planted and rng.random() < 0.4:
+                reply = rng.choice(EXPLAIN_REPLIES).format(t=planted.term, m=planted.meaning)
+            elif "tensored" in text and rng.random() < 0.5:
+                reply = "tess says this every single day 😂"
+            elif "rizz" in text and rng.random() < 0.4:
+                reply = "rizz is just charisma, it's been around for years"
+            else:
+                reply = rng.choice(NOISE_REPLIES)
+            out.append(self._post(rng, day, f"reply|{post_id}|{i}", _random_handle(rng), reply))
+        return out
 
     # --- helpers ---
 

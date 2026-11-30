@@ -4,15 +4,22 @@ import re
 from datetime import date
 from pathlib import Path
 
-from fakes import FakeLLM
+from fakes import FakeLLM, ScriptedAgentLLM, tool_call
 
 from slangking import db
 from slangking.budget import BudgetGuard
 from slangking.communities import load_communities
 from slangking.config import Settings
 from slangking.graph import Context, build_graph
+from slangking.investigator import Models
 from slangking.safety import load_blocklist
-from slangking.schemas import SafetyOutput, SafetyVerdict, ScoutOutput, ScoutTerm
+from slangking.schemas import (
+    Investigation,
+    SafetyOutput,
+    SafetyVerdict,
+    ScoutOutput,
+    ScoutTerm,
+)
 from slangking.sources.mock import MockSource
 
 DAY = date(2026, 11, 10)
@@ -38,20 +45,44 @@ def fake_safety(prompt: str) -> SafetyOutput:
     )
 
 
-def test_daily_graph_end_to_end(tmp_path: Path) -> None:
-    conn = db.connect(":memory:")
-    blocklist = tmp_path / "blocklist.txt"
-    blocklist.write_text("badword\n")
-    ctx = Context(
+class AgentPerTerm:
+    """Each term's investigation: one stored-posts search, then done."""
+
+    def bind_tools(self, tools):
+        return self
+
+    def invoke(self, messages):
+        term = re.search(r'term "(.+?)"', messages[1].content).group(1)
+        done = any(getattr(m, "type", "") == "tool" for m in messages)
+        script = "done" if done else [tool_call("search_stored_posts", term=term, limit=5)]
+        return ScriptedAgentLLM(script).invoke(messages)
+
+
+def fake_conclude(_: str) -> Investigation:
+    return Investigation(
+        meaning="m", usage="u", example_numbers=[1], confidence=0.7, evidence_note="e"
+    )
+
+
+def _context(conn, blocklist: Path, settings: Settings) -> Context:
+    return Context(
         conn=conn,
-        settings=Settings(_env_file=None),
+        settings=settings,
         scout_llm=FakeLLM(fake_scout),
         safety_llm=FakeLLM(fake_safety),
         x=BudgetGuard(MockSource("x"), conn, 1000, 0.0),
         bluesky=BudgetGuard(MockSource("bluesky"), conn, 1000, 0.0),
         communities=load_communities(Path("config/communities.yaml")),
         blocklist=load_blocklist(blocklist),
+        investigator=Models(AgentPerTerm(), FakeLLM(fake_conclude), "fake", "fake"),
     )
+
+
+def test_daily_graph_end_to_end(tmp_path: Path) -> None:
+    conn = db.connect(":memory:")
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text("badword\n")
+    ctx = _context(conn, blocklist, Settings(_env_file=None))
     state = build_graph().invoke({"day": DAY}, context=ctx)
 
     assert sum(r.posts_read for r in state["collected"]) > 900
@@ -61,3 +92,17 @@ def test_daily_graph_end_to_end(tmp_path: Path) -> None:
     rows = db.candidates_seen_on(conn, DAY)
     assert {r["term"] for r in rows} == {"context goblin", "evalbaiting"}
     assert all(r["authors"] > 1 for r in rows)
+    assert set(state["investigated"]) == {"context goblin", "evalbaiting"}
+    assert db.investigated_terms(conn) == {"context goblin", "evalbaiting"}
+
+
+def test_only_new_terms_are_investigated_and_capped(tmp_path: Path) -> None:
+    conn = db.connect(":memory:")
+    blocklist = tmp_path / "blocklist.txt"
+    blocklist.write_text("badword\n")
+    ctx = _context(conn, blocklist, Settings(_env_file=None, max_investigations_per_day=1))
+    first = build_graph().invoke({"day": DAY}, context=ctx)
+    assert len(first["investigated"]) == 1  # capped at 1 per day
+    second = build_graph().invoke({"day": date(2026, 11, 11)}, context=ctx)
+    assert len(second["investigated"]) == 1
+    assert first["investigated"] != second["investigated"]  # the other term, not a repeat

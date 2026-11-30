@@ -6,7 +6,7 @@ most people do. It tracks each term's lifecycle and drops terms that never take 
 The headline metric is **lead time**: how many days before a term goes mainstream SlangKing
 flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md).
 
-**Status:** Stage 2 (Scout + safety filter). Runs on generated mock posts until X keys are set up.
+**Status:** Stage 3 (Investigator agent). Runs on generated mock posts until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
@@ -54,10 +54,12 @@ for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 uv run slangking daily --date 2026-11-10       # collect -> scout -> safety (LangGraph)
 uv run slangking candidates --date 2026-11-10  # the clean candidate list for that day
 uv run slangking scout-eval --date 2026-11-10  # mock only: planted terms found by the Scout
+uv run slangking investigations --date 2026-11-10       # meanings, confidence, examples
+uv run slangking investigate "context goblin" --date 2026-11-10  # one term, step-by-step trace
 ```
 
 ```
-START -> collect -> scout -> safety -> END      (src/slangking/graph.py)
+START -> collect -> scout -> safety -> investigate -> END      (src/slangking/graph.py)
 ```
 
 - **collect** (plain code): see above.
@@ -68,6 +70,20 @@ START -> collect -> scout -> safety -> END      (src/slangking/graph.py)
   Unsafe terms never reach the `terms` table, and example posts that match the word list
   are never linked. Every decision is stored in `safety_checks` (future training data for a
   fine-tuned safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
+
+- **investigate** (an agent, `src/slangking/investigator.py`): for each new candidate, a
+  small LangGraph loop. The LLM picks tools (`get_history`, `search_stored_posts`,
+  `search_bluesky`, `get_replies`), and plain code stops the loop when the term's post budget
+  or max rounds run out. A final structured call writes the meaning, usage, example posts
+  (chosen only from posts it actually read) and a 0-1 confidence. No X reads yet: only stored
+  posts and Bluesky.
+
+```
+START -> agent -> should_continue? --yes--> tools -> agent
+                        | no
+                        v
+                     conclude -> END
+```
 
 Every LLM call's tokens are logged to `llm_calls`. Haiku runs at `effort: low` and with
 `json_schema` structured output, the cheaper of the two methods in our test.
@@ -113,6 +129,9 @@ src/slangking/
 ├── prompts.py      # system prompts
 ├── scout.py        # Scout: finds candidate terms (one LLM step)
 ├── safety.py       # word list + LLM safety check
+├── investigator.py        # Investigator agent (hand-built LangGraph loop)
+├── investigator_tools.py  # its tools + per-term evidence/budget tracker
 ├── graph.py        # the daily LangGraph graph
-└── cli.py          # init-db, ping, collect, usage, daily, candidates, scout-eval
+└── cli.py          # init-db, ping, collect, usage, daily, candidates,
+                    #   scout-eval, investigate, investigations
 ```

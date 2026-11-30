@@ -87,3 +87,27 @@ def test_skip_and_cap() -> None:
 def test_unparseable_answer_skips_the_batch() -> None:
     conn = _conn_with([_post(1, "context goblin")])
     assert run_scout(conn, FakeLLM(lambda _: None), MODEL, DAY, 150, 30) == []
+
+
+def test_same_term() -> None:
+    from slangking.scout import same_term
+
+    assert same_term("tensored", "absolutely tensored")
+    assert same_term("agent drip", "drip")
+    assert not same_term("drip", "dripping")  # whole words only
+    assert not same_term("context goblin", "evalbaiting")
+
+
+def test_known_name_wins_over_a_variant() -> None:
+    conn = _conn_with([_post(1, "absolutely tensored again", "tess")])
+    llm = FakeLLM(_finds("tensored"))
+    [c] = run_scout(conn, llm, MODEL, DAY, 150, 30, known={"absolutely tensored"})
+    assert c.term == "absolutely tensored"
+
+
+def test_variants_on_one_day_merge_under_the_longer_name() -> None:
+    posts = [_post(1, "all agent drip no substance", "a"), _post(2, "pure drip lol", "b")]
+    conn = _conn_with(posts)
+    llm = FakeLLM(_finds("drip", "agent drip"))
+    [c] = run_scout(conn, llm, MODEL, DAY, 150, 30)
+    assert c.term == "agent drip" and c.authors == 2

@@ -12,10 +12,12 @@ from slangking.collector import collect as run_collector
 from slangking.communities import load_communities
 from slangking.config import Provider, Settings, get_settings
 from slangking.graph import Context, build_graph
+from slangking.investigator import Models
+from slangking.investigator import investigate as run_investigator
 from slangking.llm import get_chat_model
 from slangking.safety import load_blocklist
 from slangking.scout import run_scout
-from slangking.sources.mock import PLANTED_TERMS, MockSource
+from slangking.sources.mock import DECOY_NOTES, PLANTED_BY_TERM, PLANTED_TERMS, MockSource
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
@@ -120,6 +122,7 @@ def daily(day: DayOpt = None) -> None:
         bluesky=bluesky,
         communities=load_communities(settings.communities_path),
         blocklist=load_blocklist(settings.blocklist_path),
+        investigator=_investigator_models(settings),
     )
     before = db.last_llm_call_id(conn)
     state = build_graph().invoke({"day": d}, context=context)
@@ -129,6 +132,7 @@ def daily(day: DayOpt = None) -> None:
     typer.echo(f"  candidates     {len(state['candidates'])}")
     typer.echo(f"  kept           {len(state['kept'])}: {', '.join(state['kept'])}")
     typer.echo(f"  blocked        {len(state['blocked'])}")
+    typer.echo(f"  investigated   {len(state['investigated'])}: {', '.join(state['investigated'])}")
     _print_llm_usage(conn, before)
     conn.close()
 
@@ -147,6 +151,65 @@ def candidates(day: DayOpt = None) -> None:
         new = " (new)" if r["first_seen"] == d.isoformat() else ""
         typer.echo(f"  {r['term']:<24} authors {r['authors']:>3}{new}")
         typer.echo(f"      e.g. {r['example'][:90]}")
+    if not rows:
+        typer.echo("  none")
+
+
+@app.command()
+def investigate(term: str, day: DayOpt = None) -> None:
+    """Run the Investigator on one candidate term and print every step it takes."""
+    settings = get_settings()
+    d = _day(day)
+    term = term.lower()
+    conn = db.connect(settings.database)
+    if term not in db.known_terms(conn):
+        raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
+    _, bluesky = _sources(settings, conn)
+    before = db.last_llm_call_id(conn)
+    inv = run_investigator(
+        conn,
+        term,
+        d,
+        _investigator_models(settings),
+        bluesky,
+        load_blocklist(settings.blocklist_path),
+        posts_budget=settings.investigator_posts_per_term,
+        max_rounds=settings.investigator_max_rounds,
+        on_step=_print_step,
+    )
+    typer.echo("")
+    if inv is None:
+        typer.echo("No conclusion (no evidence found).")
+    else:
+        typer.echo(f"Meaning:    {inv.meaning}")
+        typer.echo(f"Usage:      {inv.usage}")
+        typer.echo(f"Confidence: {inv.confidence:.2f}   ({inv.evidence_note})")
+        if settings.use_mock_sources:
+            typer.echo(f"Answer key: {_answer_key(term)}")
+    _print_llm_usage(conn, before)
+    conn.close()
+
+
+@app.command()
+def investigations(day: DayOpt = None) -> None:
+    """What the Investigator concluded on a day: meaning, confidence, examples."""
+    settings = get_settings()
+    d = _day(day)
+    conn = db.connect(settings.database)
+    rows = db.investigations_on(conn, d)
+    conn.close()
+
+    typer.echo(f"Investigations on {d}:")
+    for r in rows:
+        typer.echo(
+            f"\n  {r['term']}  (confidence {r['confidence']:.2f}, read {r['posts_read']} posts)"
+        )
+        typer.echo(f"    meaning: {r['meaning']}")
+        typer.echo(f"    usage:   {r['usage']}")
+        for ex in r["examples"][:2]:
+            typer.echo(f"    e.g.     {ex[:90]}")
+        if settings.use_mock_sources:
+            typer.echo(f"    answer key: {_answer_key(r['term'])}")
     if not rows:
         typer.echo("  none")
 
@@ -186,6 +249,41 @@ def scout_eval(
     typer.echo(f"  other terms          {', '.join(sorted(terms - present)) or '-'}")
     _print_llm_usage(conn, before)
     conn.close()
+
+
+def _investigator_models(settings: Settings) -> Models:
+    return Models(
+        agent=get_chat_model(settings),  # default effort: picking tools is real reasoning
+        conclude=get_chat_model(settings, effort="low"),
+        provider=settings.llm_provider,
+        name=settings.model_name,
+    )
+
+
+def _print_step(node: str, update: dict) -> None:
+    """Live trace of the Investigator: what the agent decided and what the tools returned."""
+    if node == "agent":
+        msg = update["messages"][-1]
+        for call in msg.tool_calls:
+            args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
+            typer.echo(f"→ agent calls {call['name']}({args})")
+        if not msg.tool_calls:
+            typer.echo(f"→ agent is done: {msg.text[:200]}")
+    elif node == "tools":
+        for msg in update["messages"]:
+            lines = msg.text.splitlines()
+            if len(lines) > 5:  # long result: show the first lines and the budget line
+                lines = lines[:4] + ["..."] + lines[-1:]
+            for line in lines:
+                typer.echo(f"    {line[:110]}")
+    elif node == "conclude":
+        typer.echo("→ conclude: writing the structured answer")
+
+
+def _answer_key(term: str) -> str:
+    if term in PLANTED_BY_TERM:
+        return PLANTED_BY_TERM[term].meaning
+    return DECOY_NOTES.get(term, "not planted (the Scout found it on its own)")
 
 
 def _print_llm_usage(conn, after_id: int) -> None:

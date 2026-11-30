@@ -27,19 +27,44 @@ class BudgetGuard:
         return max(0, self.daily_cap - db.posts_read(self.conn, day, platform=self.platform))
 
     def search(self, query: str, limit: int, day: date, community: str) -> list[Post]:
-        allowed = min(limit, self.remaining_today(day))
-        if allowed <= 0:
-            return []
-        posts = self.source.search(query, allowed, day)
-        self._log(day, community, "search", query, len(posts))
-        return posts
+        def fetch(n: int) -> list[Post]:
+            return self.source.search(query, n, day)
+
+        return self._fetch("search", query, limit, day, community, fetch)
 
     def user_posts(self, handle: str, limit: int, day: date, community: str) -> list[Post]:
+        def fetch(n: int) -> list[Post]:
+            return self.source.user_posts(handle, n, day)
+
+        return self._fetch("user_posts", handle, limit, day, community, fetch)
+
+    def search_term(
+        self, term: str, limit: int, day: date, community: str, questions: bool = False
+    ) -> list[Post]:
+        def fetch(n: int) -> list[Post]:
+            return self.source.search_term(term, n, day, questions)
+
+        endpoint = "search_questions" if questions else "search_term"
+        return self._fetch(endpoint, term, limit, day, community, fetch)
+
+    def replies(
+        self, post_id: str, post_text: str, limit: int, day: date, community: str
+    ) -> list[Post]:
+        def fetch(n: int) -> list[Post]:
+            return self.source.replies(post_id, post_text, n, day)
+
+        return self._fetch("replies", post_id, limit, day, community, fetch)
+
+    def _fetch(self, endpoint, query, limit, day, community, fetch) -> list[Post]:
+        """The one path every call takes: shrink to what's left today, call, log.
+
+        `fetch(n)` does the actual source call for n posts.
+        """
         allowed = min(limit, self.remaining_today(day))
         if allowed <= 0:
             return []
-        posts = self.source.user_posts(handle, allowed, day)
-        self._log(day, community, "user_posts", handle, len(posts))
+        posts = fetch(allowed)
+        self._log(day, community, endpoint, query, len(posts))
         return posts
 
     def _log(self, day: date, community: str, endpoint: str, query: str, n: int) -> None:

@@ -35,6 +35,7 @@ def run_scout(
     batch_size: int,
     max_candidates: int,
     skip: set[str] = frozenset(),
+    known: set[str] = frozenset(),
     purpose: str = "scout",
 ) -> list[Candidate]:
     groups = group_by_text(db.posts_on(conn, day))
@@ -67,7 +68,8 @@ def run_scout(
             cited = [text for text in cited if term in text.lower()]
             if not cited:
                 continue
-            candidate = found.setdefault(term, Candidate(term, t.why))
+            name = _pick_name(term, known, found)
+            candidate = found.setdefault(name, Candidate(name, t.why))
             for text in cited:
                 candidate.posts.extend(groups[text])  # all posts sharing this text
 
@@ -75,6 +77,31 @@ def run_scout(
         c.posts = _unique(c.posts)  # the same post can be cited from two batches
     ranked = sorted(found.values(), key=lambda c: c.authors, reverse=True)
     return ranked[:max_candidates]
+
+
+def same_term(a: str, b: str) -> bool:
+    """True if one term contains the other as whole words: 'tensored' / 'absolutely tensored'.
+
+    Haiku sometimes picks a slightly different span on different days; this stops one
+    term from being saved (and investigated) twice under two names.
+    """
+    return f" {a} " in f" {b} " or f" {b} " in f" {a} "
+
+
+def _pick_name(term: str, known: set[str], found: dict[str, Candidate]) -> str:
+    """The name to file `term` under. A term we already track keeps its name. Among
+    today's new terms, the longer (more specific) name wins."""
+    for k in sorted(known):
+        if same_term(term, k):
+            return k
+    for k in list(found):
+        if same_term(term, k):
+            if len(term) > len(k):  # rename to the longer name
+                found[term] = found.pop(k)
+                found[term].term = term
+                return term
+            return k
+    return term
 
 
 def group_by_text(posts: list[dict]) -> dict[str, list[dict]]:

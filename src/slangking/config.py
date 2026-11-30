@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     safety_llm_provider: Provider | None = None
     safety_llm_model: str | None = None
 
+    # --- Investigator (Stage 3) ---
+    investigator_posts_per_term: int = Field(default=40, ge=1)  # reading budget per term
+    investigator_max_rounds: int = Field(default=5, ge=1)  # max tool-calling rounds per term
+    max_investigations_per_day: int = Field(default=10, ge=0)
+
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")
 

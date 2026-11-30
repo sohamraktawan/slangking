@@ -52,3 +52,33 @@ def test_bot_accounts_are_brand_new() -> None:
 def test_bluesky_handles() -> None:
     posts = MockSource("bluesky").search("LLM", 20, DAY)
     assert all(p.platform == "bluesky" and p.author_handle.endswith(".bsky.social") for p in posts)
+
+
+def test_term_search_only_returns_posts_with_the_term_and_grows() -> None:
+    term = PLANTED_TERMS[1]  # evalbaiting
+    src = MockSource("x")
+    early = src.search_term(term.term, 100, term.start + timedelta(days=1))
+    later = src.search_term(term.term, 100, term.start + timedelta(days=8))
+    assert later and all(term.term in p.text for p in early + later)
+    assert len(later) > len(early)
+    asks = src.search_term(term.term, 100, term.start + timedelta(days=8), questions=True)
+    assert asks and all("mean" in p.text or "saying" in p.text for p in asks)
+
+
+def test_term_search_decoys_and_unknown_terms() -> None:
+    src = MockSource("x")
+    tess = src.search_term("absolutely tensored", 50, DAY)
+    assert {p.author_handle for p in tess} == {CATCHPHRASE_AUTHOR}
+    assert src.search_term("never heard of it", 50, DAY) == []
+
+
+def test_replies_sometimes_explain_the_term() -> None:
+    term = PLANTED_TERMS[0]
+    src = MockSource("bluesky")
+    replies = [
+        r.text
+        for i in range(20)
+        for r in src.replies(f"post{i}", f"such a {term.term} today", 10, DAY)
+    ]
+    assert any(term.meaning in r for r in replies)
+    assert src.replies("p1", "t", 10, DAY) == src.replies("p1", "t", 10, DAY)  # deterministic

@@ -12,7 +12,7 @@ Full design: see `docs/DESIGN.md`. Read it before any bigger change.
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 3: Investigator agent. Stage 2 (Scout + safety) is done on mock data. Still open from Stage 1: real X and Bluesky clients (implement `Source` in `sources/`) once keys exist, and daily scheduling. Stage 2 open item: tune SCOUT_BATCH_SIZE on real posts (mock posts have too few distinct texts). (Update this line as stages are completed.)
+Stage 4: FastAPI + simple web page. Stage 3 (Investigator) is done on mock data; the Investigator reads no X yet (stored posts + Bluesky only). Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); check whether Investigator confidence scores are well calibrated (Stage 6 evals; mock usage posts are too repetitive to judge). (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+

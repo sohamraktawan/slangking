@@ -28,3 +28,19 @@ class SafetyVerdict(BaseModel):
 
 class SafetyOutput(BaseModel):
     verdicts: list[SafetyVerdict]
+
+
+class Investigation(BaseModel):
+    meaning: str = Field(description="What the term means, in one or two plain sentences.")
+    usage: str = Field(
+        description="How it is used: part of speech, tone, who uses it. One sentence."
+    )
+    example_numbers: list[int] = Field(
+        description="Numbers of the 2-3 posts that best show the meaning."
+    )
+    confidence: float = Field(
+        ge=0,
+        le=1,
+        description="0-1: how sure you are, given how clear and consistent the evidence is.",
+    )
+    evidence_note: str = Field(description="One sentence: what evidence this is based on.")

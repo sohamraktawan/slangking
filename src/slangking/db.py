@@ -4,6 +4,7 @@ Plain SQL with ? placeholders and no SQLite-only features, so a later move to Po
 is mostly a driver swap. Each stage adds its own tables to SCHEMA.
 """
 
+import json
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -80,6 +81,22 @@ CREATE TABLE IF NOT EXISTS safety_checks (
     checked_by  TEXT    NOT NULL,  -- 'blocklist' or the model name
     checked_at  TEXT    NOT NULL
 );
+
+-- What the Investigator concluded about a term (one row per investigation).
+CREATE TABLE IF NOT EXISTS investigations (
+    id             INTEGER PRIMARY KEY,
+    term           TEXT    NOT NULL REFERENCES terms (term),
+    day            TEXT    NOT NULL,
+    meaning        TEXT    NOT NULL,
+    usage          TEXT    NOT NULL,
+    confidence     REAL    NOT NULL,  -- 0..1
+    evidence_note  TEXT    NOT NULL,
+    example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id"
+    posts_read     INTEGER NOT NULL,
+    tool_rounds    INTEGER NOT NULL,
+    model          TEXT    NOT NULL,
+    created_at     TEXT    NOT NULL
+);
 """
 
 
@@ -87,7 +104,11 @@ def connect(path: Path | str) -> sqlite3.Connection:
     """Open the database (creating its folder if needed) and make sure tables exist."""
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # LangGraph's ToolNode runs tools in worker threads. check_same_thread=False lets
+    # those threads use this connection, but only one at a time: the Investigator's tools
+    # take a lock (see investigator_tools.py). Python's sqlite3 connection is not safe for
+    # truly simultaneous use, even when the SQLite library itself is thread-safe.
+    conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["model"]
     conn.execute("PRAGMA foreign_keys = ON")
     init_db(conn)
@@ -281,3 +302,111 @@ def candidates_seen_on(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row]
         " GROUP BY t.term ORDER BY authors DESC",
         (day.isoformat(), day.isoformat()),
     ).fetchall()
+
+
+def link_posts(conn: sqlite3.Connection, term: str, posts: list[dict]) -> None:
+    conn.executemany(
+        "INSERT INTO term_posts (term, platform, post_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        [(term, p["platform"], p["id"]) for p in posts],
+    )
+    conn.commit()
+
+
+def search_posts_text(conn: sqlite3.Connection, term: str, until: date, limit: int) -> list[dict]:
+    """Stored posts containing `term` (any case), collected on or before `until`, newest first."""
+    pattern = "%" + _escape_like(term.lower()) + "%"
+    rows = conn.execute(
+        "SELECT platform, id, author_handle, text, collected_on FROM posts"
+        " WHERE LOWER(text) LIKE ? ESCAPE '\\' AND collected_on <= ?"
+        " ORDER BY collected_on DESC, id LIMIT ?",
+        (pattern, until.isoformat(), limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _escape_like(s: str) -> str:
+    """In LIKE, % and _ are wildcards. Escape them so a term like "10%" is matched literally."""
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def term_history(conn: sqlite3.Connection, term: str) -> dict | None:
+    """What we already know about a term, or None if it isn't in `terms`."""
+    row = conn.execute(
+        "SELECT t.first_seen, t.last_seen, COUNT(DISTINCT p.collected_on) AS days,"
+        " COUNT(DISTINCT p.author_handle) AS authors, COUNT(p.id) AS posts"
+        " FROM terms t"
+        " LEFT JOIN term_posts tp ON tp.term = t.term"
+        " LEFT JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+        " WHERE t.term = ? GROUP BY t.term",
+        (term,),
+    ).fetchone()
+    if row is None:
+        return None
+    history = dict(row)
+    last = conn.execute(
+        "SELECT day, meaning, confidence FROM investigations WHERE term = ?"
+        " ORDER BY id DESC LIMIT 1",
+        (term,),
+    ).fetchone()
+    history["last_investigation"] = dict(last) if last else None
+    return history
+
+
+def investigated_terms(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT DISTINCT term FROM investigations")}
+
+
+def save_investigation(
+    conn: sqlite3.Connection,
+    term: str,
+    day: date,
+    meaning: str,
+    usage: str,
+    confidence: float,
+    evidence_note: str,
+    example_keys: list[str],
+    posts_read: int,
+    tool_rounds: int,
+    model: str,
+    created_at: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO investigations (term, day, meaning, usage, confidence, evidence_note,"
+        " example_posts, posts_read, tool_rounds, model, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            term,
+            day.isoformat(),
+            meaning,
+            usage,
+            confidence,
+            evidence_note,
+            json.dumps(example_keys),
+            posts_read,
+            tool_rounds,
+            model,
+            created_at,
+        ),
+    )
+    conn.commit()
+
+
+def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """Investigations made on `day`, with their example post texts."""
+    rows = conn.execute(
+        "SELECT * FROM investigations WHERE day = ? ORDER BY confidence DESC", (day.isoformat(),)
+    ).fetchall()
+    out = []
+    for r in rows:
+        item = dict(r)
+        keys = json.loads(item["example_posts"])
+        item["examples"] = []
+        for key in keys:
+            platform, post_id = key.split(":", 1)
+            post = conn.execute(
+                "SELECT text FROM posts WHERE platform = ? AND id = ?", (platform, post_id)
+            ).fetchone()
+            if post:
+                item["examples"].append(post["text"])
+        out.append(item)
+    return out
