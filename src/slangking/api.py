@@ -133,8 +133,13 @@ class Health(BaseModel):
 
 
 def open_readonly(db_path: Path) -> sqlite3.Connection:
-    """mode=ro: the web layer can never change data, even if it has a bug."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    """mode=ro: the web layer can never change data, even if it has a bug.
+
+    check_same_thread=False: FastAPI may open the connection in one worker thread and close
+    it (after the response) in another. Safe here: each request has its own connection and
+    uses it from one thread at a time.
+    """
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
