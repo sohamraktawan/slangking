@@ -29,13 +29,17 @@ class PlantedTerm:
     examples: tuple[str, ...]  # "{t}" is replaced by the term
     fizzle_after_days: int | None = None  # set = usage drops after this many days
     mainstream_after_days: int | None = None  # set = an explainer appears after this many days
+    base_strength: float = 0.01  # share of posts using it on its first day
+    initial_adopters: int = 2  # accounts using it on day 1 (viral terms start wide)
+    adopters_per_day: int = 2
+    decoy: str | None = None  # set = not real rising slang; the answer key says why
 
     def strength(self, day: date) -> float:
         """Chance that one post uses this term on `day`. Grows 25% a day, capped at 15%."""
         days = (day - self.start).days
         if days < 0:
             return 0.0
-        s = min(0.15, 0.01 * 1.25**days)
+        s = min(0.15, self.base_strength * 1.25**days)
         if self.fizzle_after_days is not None and days > self.fizzle_after_days:
             s *= 0.6 ** (days - self.fizzle_after_days)
         return s
@@ -47,7 +51,8 @@ class PlantedTerm:
 
     def adopters(self, day: date) -> int:
         """How many different accounts use the term by `day` (spread grows over time)."""
-        return min(200, 2 + 2 * max(0, (day - self.start).days))
+        days = max(0, (day - self.start).days)
+        return min(300, self.initial_adopters + self.adopters_per_day * days)
 
 
 PLANTED_TERMS = (
@@ -104,6 +109,64 @@ PLANTED_TERMS = (
         ),
         fizzle_after_days=6,
     ),
+    # --- Verifier test cases (Stage 5) ---
+    PlantedTerm(
+        term="yapflation",
+        meaning="models getting wordier over time, which inflates token bills",
+        start=EPOCH + timedelta(days=2),
+        examples=(
+            "the {t} is real, the same answer now takes 3x the tokens",
+            "{t} hit our API bill hard this month",
+            "every model update brings more {t}",
+        ),
+        base_strength=0.05,
+        initial_adopters=25,  # viral: wide spread from day 1, so concentration is low
+        adopters_per_day=5,
+    ),
+    PlantedTerm(
+        term="ghost prompt",
+        meaning="(two competing meanings: a hidden prompt planted in a web page to hijack AI"
+        " agents, or a prompt you write and never send)",
+        start=EPOCH + timedelta(days=2),
+        examples=(
+            "found a {t} hidden in a product page telling agents to buy more",
+            "someone hid a {t} in white text on their site",
+            "wrote a whole {t} at 3am and never hit enter",
+            "my notes app is full of {t}s I never sent",
+        ),
+        base_strength=0.04,
+        initial_adopters=40,  # widely discussed, so the meaning check is what decides
+        adopters_per_day=4,
+        decoy="decoy: two competing meanings (expect disputed)",
+    ),
+    PlantedTerm(
+        term="orca-9",
+        meaning="codename of an unreleased AI model (fictional)",
+        start=EPOCH + timedelta(days=1),
+        examples=(
+            "{t} benchmarks leaked and they look wild",
+            "is {t} the model behind the new assistant?",
+            "everyone is testing {t} in the arena today",
+        ),
+        base_strength=0.04,
+        initial_adopters=20,
+        adopters_per_day=4,
+        decoy="decoy: a model codename (expect reject via entity_lookup)",
+    ),
+    PlantedTerm(
+        term="sparse grafting",
+        meaning="a machine-learning technique (fictional)",
+        start=EPOCH + timedelta(days=1),
+        examples=(
+            "tried {t} on our 7B model, nice speedup",
+            "new paper on {t} just dropped",
+            "{t} beats LoRA on our evals",
+        ),
+        base_strength=0.04,
+        initial_adopters=40,  # many researchers discuss it: low concentration
+        adopters_per_day=4,
+        decoy="decoy: technical jargon (expect reject via arxiv_search)",
+    ),
 )
 
 # --- Decoys -----------------------------------------------------------------------------
@@ -119,7 +182,7 @@ MAINSTREAM_POSTS = (
     "the rizz on this model launch video is unreal",
     "zero rizz in this README but the code is great",
 )
-CATCHPHRASE_AUTHOR = "tensor_tess"  # only this one account ever says it
+CATCHPHRASE_AUTHOR = "tensor_tess"  # nearly all uses; a few friends quote her
 CATCHPHRASE_POSTS = (
     "absolutely tensored after that training run",
     "another day, absolutely tensored",
@@ -178,6 +241,65 @@ def _vary(rng: random.Random, text: str) -> str:
     return f"{rng.choice(OPENINGS)}{text}{rng.choice(ENDINGS)}"
 
 
+# --- Mock lookups for the Verifier's tools ------------------------------------------------
+# web_search: explainer pages (url, title, text, date). The Verifier's LLM step decides
+# whether each page describes the claimed meaning; only those count.
+MOCK_WEB_PAGES: dict[str, list[dict]] = {
+    "rizz": [
+        {"url": "https://dictionary.example/rizz", "title": "Rizz Definition & Meaning",
+         "text": "Rizz: romantic charm or charisma; short for charisma.", "date": "2023-09-19"},
+        {"url": "https://news.example/what-is-rizz", "title": "What does rizz mean?",
+         "text": "Rizz is slang for charm, the ability to attract someone.", "date": "2023-12-04"},
+        {"url": "https://wiki.example/rizz", "title": "rizz - Wiktionary",
+         "text": "Noun. (slang) Charisma, charm, especially in flirting.", "date": "2022-06-01"},
+    ],
+    "agent drip": [  # pages about "drip" (fashion), a different meaning: must not count
+        {"url": "https://style.example/drip", "title": "What does drip mean?",
+         "text": "Drip means a stylish, expensive-looking outfit.", "date": "2021-03-02"},
+        {"url": "https://dictionary.example/drip", "title": "Drip slang",
+         "text": "Drip: fashionable clothes and accessories.", "date": "2020-11-20"},
+    ],
+    "yapflation": [
+        {"url": "https://blog.example/yapflation", "title": "Is yapflation real?",
+         "text": "Users say newer models are wordier, raising token costs ('yapflation').",
+         "date": "2026-11-08"},
+    ],
+}  # fmt: skip
+# entity_lookup: Wikipedia / Wikidata-style entries.
+MOCK_ENTITIES: dict[str, list[dict]] = {
+    "orca-9": [{"label": "Orca-9", "url": "https://wiki.example/Orca-9",
+                "description": "large language model developed by Orca Labs (fictional)"}],
+    "quillmesh": [{"label": "Quillmesh", "url": "https://wiki.example/Quillmesh",
+                   "description": "software product for AI agent pipelines (fictional)"}],
+    "rizz": [{"label": "rizz", "url": "https://wiki.example/rizz",
+              "description": "English slang word meaning charisma"}],
+}  # fmt: skip
+# arxiv_search: number of papers mentioning the term.
+MOCK_ARXIV_COUNTS: dict[str, int] = {"sparse grafting": 40, "orca-9": 1}
+
+
+def mock_web_pages(term: str, day: date) -> list[dict]:
+    """Explainer pages that exist on `day` (planted terms get one when they go mainstream)."""
+    pages = [p for p in MOCK_WEB_PAGES.get(term, []) if p["date"] <= day.isoformat()]
+    planted = PLANTED_BY_TERM.get(term)
+    if planted and planted.mainstream_on() and day >= planted.mainstream_on():
+        for i, site in enumerate(("news", "dictionary", "explainers")):
+            pages.append({
+                "url": f"https://{site}.example/{term.replace(' ', '-')}",
+                "title": f"What does '{term}' mean?",
+                "text": f"'{term}' means {planted.meaning}.",
+                "date": (planted.mainstream_on() + timedelta(days=i)).isoformat(),
+            })  # fmt: skip
+    return pages
+
+
+def mock_arxiv(term: str) -> dict:
+    n = MOCK_ARXIV_COUNTS.get(term, 0)
+    papers = [{"id": f"2611.{i:05d}", "title": f"{term.title()} for Efficient Models, part {i}"}
+              for i in range(min(n, 5))]  # fmt: skip
+    return {"total": n, "papers": papers}
+
+
 ADJECTIVES = ("quiet", "lazy", "neural", "sparse", "dense", "tiny", "async", "cosmic", "rapid")
 NOUNS = ("gradient", "tensor", "kernel", "token", "agent", "prompt", "vector", "cache", "pixel")
 
@@ -231,6 +353,8 @@ class MockSource:
             for _ in range(min(n, limit)):
                 if who == BOT_PREFIX:
                     author = f"{BOT_PREFIX}{rng.randrange(50)}"
+                elif who == CATCHPHRASE_AUTHOR:
+                    author = _catchphrase_author(rng)
                 else:
                     author = who or _random_handle(rng)
                 items.append((author, rng.choice(texts)))
@@ -272,8 +396,8 @@ class MockSource:
             return _random_handle(rng), rng.choice(MAINSTREAM_POSTS)
         if roll < 0.10:
             return f"{BOT_PREFIX}{rng.randrange(50)}", BOT_POST
-        if roll < 0.11:
-            return CATCHPHRASE_AUTHOR, rng.choice(CATCHPHRASE_POSTS)
+        if roll < 0.125:
+            return _catchphrase_author(rng), rng.choice(CATCHPHRASE_POSTS)
         return _random_handle(rng), f"{rng.choice(OPENERS)} {rng.choice(TOPICS)}".strip()
 
     def _confusion_post(self, rng: random.Random, day: date) -> tuple[str, str]:
@@ -296,6 +420,11 @@ class MockSource:
             text=text,
             created_at=midnight + timedelta(seconds=rng.randrange(86_400)),
         )
+
+
+def _catchphrase_author(rng: random.Random) -> str:
+    """Tess writes ~75% of uses; 6 friends quote her. High top-3 concentration."""
+    return CATCHPHRASE_AUTHOR if rng.random() < 0.75 else f"tess_friend{rng.randrange(6)}"
 
 
 def _digest(s: str) -> str:

@@ -55,9 +55,13 @@
   .empty { color: var(--muted); text-align: center; padding: 40px 0; }
   .verdict { font-size: 12px; padding: 1px 8px; border-radius: 99px; margin-left: 8px;
              font-weight: 500; vertical-align: middle; }
-  .v-passed { background: #dcfce7; color: #166534; }
-  .v-rejected { background: #fee2e2; color: #991b1b; }
-  .v-unresolved, .v-none { background: var(--line); color: var(--muted); }
+  .v-accepted { background: #dcfce7; color: #166534; }
+  .v-discarded { background: #fee2e2; color: #991b1b; }
+  .v-watchlist { background: #fef3c7; color: #92400e; }
+  .v-candidate { background: var(--line); color: var(--muted); }
+  table.checks { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.checks td { border-top: 1px solid var(--line); padding: 4px 6px; vertical-align: top; }
+  .fatal { color: #b91c1c; font-weight: 600; } .weakening { color: #b45309; }
   .rejected { opacity: .7; }
   .toggle { background: none; border: none; color: var(--accent); font: inherit;
             cursor: pointer; padding: 8px 0; }
@@ -67,9 +71,9 @@
 <body>
 <main>
   <h1>SlangKing <span id="mode" class="badge" hidden>mock data</span></h1>
-  <p class="subtitle">Candidate slang terms with what they seem to mean. Each one is
-     challenged by a Skeptic agent; rejected terms are hidden. Not ranked yet: scoring
-     comes next.</p>
+  <p class="subtitle">Candidate slang terms with what they seem to mean. A Verifier agent
+     checks each claim with web, Wikipedia, arXiv and fresh posts; discarded terms are
+     hidden. Not ranked yet: scoring comes next.</p>
   <input id="search" type="search" placeholder="Search terms or meanings…">
   <div id="list"></div>
   <button id="toggle" class="toggle" hidden></button>
@@ -98,25 +102,31 @@ function confidenceView(confidence) {
   return wrap;
 }
 
-const REASONS = {
-  typo: "a typo", brand_or_name: "a brand or name", one_person: "one person's catchphrase",
-  bot_or_spam: "a bot or spam campaign", already_mainstream: "already mainstream",
-  not_slang: "not slang", no_agreed_meaning: "no agreed meaning",
-};
+function statusBadge(t) {
+  const labels = {
+    accepted: "✓ verified", watchlist: "~ watchlist (disputed)",
+    discarded: "✗ discarded", candidate: "waiting for evidence",
+  };
+  return el("span", `verdict v-${t.status}`, labels[t.status] || t.status);
+}
 
-function verdictBadge(t) {
-  const labels = { passed: "✓ passed Skeptic", unresolved: "? unresolved" };
-  const text = t.verdict === "rejected"
-    ? `✗ ${REASONS[t.verdict_reason] || "rejected"}`
-    : labels[t.verdict] || "waiting for evidence";
-  return el("span", `verdict v-${t.verdict || "none"}`, text);
+// Only http(s) links become clickable; anything else (post ids, notes) stays plain text.
+function evidenceNode(text) {
+  if (/^https?:\/\//.test(text)) {
+    const a = el("a", null, text);
+    a.href = text;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
+  return el("span", null, text);
 }
 
 function card(t) {
-  const node = el("div", t.verdict === "rejected" ? "card rejected" : "card");
+  const node = el("div", t.status === "discarded" ? "card rejected" : "card");
   const head = el("div", "row");
   const name = el("span", "term", t.term);
-  name.append(verdictBadge(t));
+  name.append(statusBadge(t));
   head.append(name, confidenceView(t.confidence));
   node.append(head);
   if (t.meaning) node.append(el("p", "meaning", t.meaning));
@@ -137,14 +147,21 @@ async function toggleDetail(node, term) {
   const box = el("div", "detail");
   if (d.usage) box.append(el("h3", null, "How it's used"), el("p", null, d.usage));
   if (d.evidence_note) box.append(el("h3", null, "Evidence"), el("p", "meta", d.evidence_note));
-  if (d.debate.length) {
-    box.append(el("h3", null, "Skeptic's review"));
-    for (const r of d.debate) {
-      const said = { pass: "passed", reject: "rejected", challenge: "challenged" }[r.decision];
-      let text = `Round ${r.round}: ${said}. ${r.explanation}`;
-      if (r.decision === "challenge") text += ` Asked to check: ${r.objection}`;
-      box.append(el("p", "round", text));
+  if (d.status_reason) box.append(el("h3", null, "Verifier"), el("p", "meta", d.status_reason));
+  if (d.checks.length) {
+    const table = el("table", "checks");
+    for (const c of d.checks) {
+      const row = document.createElement("tr");
+      const evidence = el("td");
+      c.evidence.slice(0, 3).forEach((e, i) => {
+        if (i) evidence.append(document.createElement("br"));
+        evidence.append(evidenceNode(e));
+      });
+      row.append(el("td", c.effect, c.name), el("td", null, String(c.measured)),
+                 el("td", "meta", c.threshold), evidence);
+      table.append(row);
     }
+    box.append(el("h3", null, `Checks (${d.verifier_mode} mode)`), table);
   }
   if (d.examples.length) {
     box.append(el("h3", null, "Example posts"));
@@ -175,8 +192,8 @@ function render() {
   const q = document.getElementById("search").value.trim().toLowerCase();
   const matches = terms.filter((t) =>
     t.term.includes(q) || (t.meaning || "").toLowerCase().includes(q));
-  const kept = matches.filter((t) => t.verdict !== "rejected");
-  const rejected = matches.filter((t) => t.verdict === "rejected");
+  const kept = matches.filter((t) => t.status !== "discarded");
+  const rejected = matches.filter((t) => t.status === "discarded");
 
   const list = document.getElementById("list");
   list.replaceChildren(...kept.map(card));
@@ -184,7 +201,7 @@ function render() {
 
   const toggle = document.getElementById("toggle");
   toggle.hidden = !rejected.length;
-  toggle.textContent = `${showRejected ? "Hide" : "Show"} rejected (${rejected.length})`;
+  toggle.textContent = `${showRejected ? "Hide" : "Show"} discarded (${rejected.length})`;
   document.getElementById("rejected").replaceChildren(...(showRejected ? rejected.map(card) : []));
 }
 

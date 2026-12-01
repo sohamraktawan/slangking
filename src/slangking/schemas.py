@@ -46,23 +46,62 @@ class Investigation(BaseModel):
     evidence_note: str = Field(description="One sentence: what evidence this is based on.")
 
 
-Reason = Literal[
-    "none",
-    "typo",
-    "brand_or_name",
-    "one_person",
-    "bot_or_spam",
-    "already_mainstream",
-    "not_slang",
-    "no_agreed_meaning",
-]
+# --- Verifier -----------------------------------------------------------------------------
+
+Effect = Literal["fatal", "weakening", "ok"]
 
 
-class SkepticVerdict(BaseModel):
-    decision: Literal["pass", "reject", "challenge"]
-    reason: Reason = Field(description='Why it fails; "none" if it passes.')
-    explanation: str = Field(description="One or two sentences, citing the evidence.")
-    objection: str = Field(
+class Check(BaseModel):
+    """One grounded check. Built by code from a tool result, never written by the LLM."""
+
+    name: str
+    measured: float | int | str  # the measured value
+    threshold: str  # e.g. ">= 3 pages is fatal"
+    evidence: list[str]  # URLs, post ids, paper ids... (a check without evidence is discarded)
+    effect: Effect
+    note: str = ""
+
+
+class VerifierDecision(BaseModel):
+    """What the LLM decides after the checks. Code then applies hard rules on top."""
+
+    verdict: Literal["accept", "reject", "disputed"]
+    reason: str = Field(description="One or two sentences, naming the checks it rests on.")
+    relies_on: list[str] = Field(default=[], description="Names of the checks used.")
+    reinvestigate_request: str = Field(
         default="",
-        description="Only for challenge: what exactly the investigator must check or fix.",
+        description="Only if one targeted re-check by the investigator could settle it: what to"
+        " check. Empty otherwise.",
     )
+
+
+class VerifierResult(BaseModel):
+    verdict: Literal["accept", "reject", "disputed"]
+    checks: list[Check]
+    reason: str
+    reinvestigate_request: str | None = None
+
+
+class PageJudgement(BaseModel):
+    url: str
+    title: str = ""
+    same_meaning: bool = Field(description="Does this page explain the claimed meaning?")
+    date: str | None = Field(default=None, description="Publication date YYYY-MM-DD, if shown.")
+
+
+class PageJudgements(BaseModel):
+    pages: list[PageJudgement]
+
+
+class PostFit(BaseModel):
+    number: int
+    fits: bool = Field(description="Does the claimed meaning explain how this post uses the term?")
+    sense: int = Field(description="Number (1, 2, ...) of the sense in `senses` this post uses.")
+
+
+class MeaningFit(BaseModel):
+    senses: list[str] = Field(
+        description="First: the distinct meanings the posts use (1 to 3). Different aspects,"
+        " causes or consequences of ONE meaning are one sense.",
+    )
+    posts: list[PostFit]

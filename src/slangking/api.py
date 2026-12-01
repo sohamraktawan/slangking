@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from slangking import db
+from slangking.schemas import Check
 
 INDEX_HTML = Path(__file__).parent / "web" / "index.html"
 
@@ -32,23 +33,13 @@ class TermSummary(BaseModel):
     meaning: str | None  # None = not investigated yet
     confidence: float | None
     example: str | None
-    verdict: str | None  # passed | rejected | unresolved; None = not reviewed yet
-    verdict_reason: str | None
-    verdict_explanation: str | None
+    status: str  # candidate | accepted | watchlist | discarded
+    status_reason: str
 
 
 class DayCount(BaseModel):
     day: str
     posts: int
-
-
-class DebateRound(BaseModel):
-    round: int
-    decision: str  # the Skeptic's: pass | reject | challenge
-    reason: str
-    explanation: str
-    objection: str
-    outcome: str
 
 
 class TermDetail(BaseModel):
@@ -63,10 +54,10 @@ class TermDetail(BaseModel):
     evidence_note: str | None
     examples: list[str]
     posts_per_day: list[DayCount]
-    verdict: str | None
-    verdict_reason: str | None
-    verdict_explanation: str | None
-    debate: list[DebateRound]
+    status: str
+    status_reason: str
+    checks: list[Check]  # the Verifier's grounded checks (no author handles)
+    verifier_mode: str | None
 
 
 class Health(BaseModel):

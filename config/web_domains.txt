@@ -1,4 +1,4 @@
-# Credible sources for the web mainstream check (one domain per line, # = comment).
+# Credible sources for the Verifier's web_search tool (one domain per line, # = comment).
 # Mainstream = a dictionary entry or a news explainer. Urban Dictionary / Know Your Meme
 # alone only count as an "early sign" (anyone can add an entry).
 #

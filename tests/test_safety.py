@@ -93,7 +93,8 @@ def test_unclean_example_posts_are_dropped(blocklist) -> None:
 def test_known_terms_are_not_rechecked(blocklist) -> None:
     conn = db.connect(":memory:")
     conn.execute(
-        "INSERT INTO terms VALUES ('context goblin', 'candidate', '2026-11-01', '2026-11-01', 'r')"
+        "INSERT INTO terms (term, status, first_seen, last_seen, scout_reason)"
+        " VALUES ('context goblin', 'candidate', '2026-11-01', '2026-11-01', 'r')"
     )
     llm = FakeLLM(_verdicts())
     kept, _ = filter_candidates(conn, llm, MODEL, [_cand("context goblin", "x")], blocklist)

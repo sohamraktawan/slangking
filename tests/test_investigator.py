@@ -86,8 +86,8 @@ def test_loop_stops_when_budget_runs_out(conn, blocklist) -> None:
     agent = ScriptedAgentLLM(search, search, search, search)
     steps: list[str] = []
     _run(conn, blocklist, agent, budget=1, steps=steps)
-    # Budget is 1 post: one search uses it up, then code stops the loop.
-    assert steps == ["agent", "tools", "agent", "conclude"]
+    # Budget is 1 post: one search uses it up, then code stops the loop (no extra LLM turn).
+    assert steps == ["agent", "tools", "conclude"]
 
 
 def test_loop_stops_at_max_rounds(conn, blocklist) -> None:

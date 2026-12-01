@@ -37,12 +37,6 @@ def test_nothing_before_a_term_starts() -> None:
     assert _posts_with(term.term, term.start - timedelta(days=1)) == []
 
 
-def test_catchphrase_has_one_author() -> None:
-    posts = [p for d in range(10) for p in _posts_with("tensored", DAY + timedelta(days=d))]
-    assert posts
-    assert {p.author_handle for p in posts} == {CATCHPHRASE_AUTHOR}
-
-
 def test_bot_accounts_are_brand_new() -> None:
     posts = [p for p in MockSource("x").search(AI_QUERY, 500, DAY) if "GPTCOIN" in p.text]
     assert posts
@@ -82,3 +76,22 @@ def test_replies_sometimes_explain_the_term() -> None:
     ]
     assert any(term.meaning in r for r in replies)
     assert src.replies("p1", "t", 10, DAY) == src.replies("p1", "t", 10, DAY)  # deterministic
+
+
+def test_verifier_test_cases_are_in_the_mock() -> None:
+    from slangking.sources.mock import PLANTED_BY_TERM
+
+    viral = PLANTED_BY_TERM["yapflation"]
+    assert viral.adopters(viral.start) >= 20  # wide from day 1: low concentration
+    assert PLANTED_BY_TERM["orca-9"].decoy and PLANTED_BY_TERM["sparse grafting"].decoy
+    ghost = MockSource("x").search_term("ghost prompt", 300, DAY)
+    hidden = sum("hid" in p.text for p in ghost)
+    never_sent = sum("never" in p.text for p in ghost)
+    assert hidden and never_sent  # both meanings are in use
+
+
+def test_catchphrase_has_a_few_friends_but_one_main_author() -> None:
+    posts = [p for d in range(15) for p in _posts_with("tensored", DAY + timedelta(days=d))]
+    authors = [p.author_handle for p in posts]
+    assert authors.count(CATCHPHRASE_AUTHOR) / len(authors) > 0.6
+    assert len(set(authors)) > 1

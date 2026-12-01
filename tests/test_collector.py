@@ -50,3 +50,10 @@ def test_duplicate_posts_are_stored_once() -> None:
     posts = MockSource("x").search("LLM", 10, DAY)
     assert db.save_posts(conn, posts, DAY, "ai", "LLM") == 10
     assert db.save_posts(conn, posts, DAY, "ai", "LLM") == 0
+
+
+def test_curated_timelines_are_labelled() -> None:
+    conn, x, bluesky = _setup()
+    collect(conn, DAY, [AI], x, bluesky)
+    queries = {r[0] for r in conn.execute("SELECT DISTINCT query FROM posts")}
+    assert "@mock_ai_founder" in queries and "LLM" in queries

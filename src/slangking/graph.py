@@ -9,13 +9,14 @@ How LangGraph works here:
   LLMs, sources). Passed once at invoke(..., context=...) and read via runtime.context.
   Tests pass fakes here.
 - Nodes are plain functions. Being in a graph doesn't make something an agent.
-- The review node runs the debate (review.py) once per new term: the Investigator and the
-  Skeptic, each an agent with its own graph, going back and forth up to 3 rounds.
-  "Each agent is a subgraph; one main graph connects them".
+- The review node runs the pipeline (pipeline.py) for each candidate with enough evidence:
+  the Investigator, then the Verifier (each an agent with its own graph), then routing to
+  accepted / discarded / watchlist. "Each agent is a subgraph; one main graph connects them".
 """
 
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import date
 from typing import TypedDict
@@ -31,10 +32,11 @@ from slangking.budget import BudgetGuard
 from slangking.collector import CommunityResult, collect
 from slangking.communities import Community
 from slangking.config import Settings
-from slangking.mainstream import MainstreamChecker
-from slangking.review import ReviewKit, run_review
+from slangking.lookups import Lookups
+from slangking.pipeline import PipelineKit, run_pipeline
 from slangking.safety import filter_candidates
 from slangking.scout import Candidate, run_scout
+from slangking.verifier_checks import outside_accounts
 
 
 class DailyState(TypedDict, total=False):
@@ -43,7 +45,7 @@ class DailyState(TypedDict, total=False):
     candidates: list[Candidate]  # set by scout
     kept: list[str]  # set by safety
     blocked: list[str]  # set by safety
-    reviewed: dict[str, str]  # term -> outcome, set by review
+    reviewed: dict[str, str]  # term -> accepted | discarded | watchlist | ..., set by review
 
 
 @dataclass
@@ -57,8 +59,9 @@ class Context:
     communities: list[Community]
     blocklist: re.Pattern
     investigator: Models
-    skeptic: Models
-    checker: MainstreamChecker
+    verifier: Models
+    lookups: Lookups
+    lock: threading.Lock  # the one DB lock (shared with lookups and the agents' tools)
 
 
 def collect_node(state: DailyState, runtime: Runtime[Context]) -> dict:
@@ -100,29 +103,26 @@ def safety_node(state: DailyState, runtime: Runtime[Context]) -> dict:
 
 def review_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     ctx = runtime.context
-    kit = ReviewKit(
-        ctx.conn,
-        ctx.settings,
-        ctx.investigator,
-        ctx.skeptic,
-        ctx.bluesky,
-        ctx.blocklist,
-        ctx.checker,
-    )
     s = ctx.settings
-    done_before = db.reviewed_terms(ctx.conn)
+    kit = PipelineKit(
+        ctx.conn, s, ctx.investigator, ctx.verifier, ctx.bluesky, ctx.blocklist, ctx.lookups,
+        ctx.lock,
+    )  # fmt: skip
+    waiting = db.terms_with_status(ctx.conn, "candidate")
     todo = [
-        t
-        for t in state["kept"]
-        if t not in done_before and enough_evidence(db.term_stats(ctx.conn, t), s)
+        t for t in state["kept"] if t in waiting and enough_evidence(ctx.conn, t, state["day"], s)
     ]
     todo = todo[: s.max_reviews_per_day]
-    return {"reviewed": {term: run_review(kit, term, state["day"]) for term in todo}}
+    return {"reviewed": {term: run_pipeline(kit, term, state["day"]) for term in todo}}
 
 
-def enough_evidence(stats: dict, s: Settings) -> bool:
-    """Plain-code gate: is there enough evidence yet to debate this term?"""
-    return stats["days_seen"] >= s.review_min_days and stats["accounts"] >= s.review_min_accounts
+def enough_evidence(conn: sqlite3.Connection, term: str, day: date, s: Settings) -> bool:
+    """Plain-code gate: verify a term only once it has been seen on enough days AND is used
+    by enough accounts outside our curated list (curated accounts are early adopters by
+    design; a term only they use is too early to judge, not "concentrated")."""
+    days = db.term_stats(conn, term)["days_seen"]
+    outside = outside_accounts(db.term_author_stats(conn, term, day))
+    return days >= s.review_min_days and outside >= s.review_min_accounts
 
 
 def build_graph() -> CompiledStateGraph:

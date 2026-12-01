@@ -6,7 +6,7 @@ is mostly a driver swap. Each stage adds its own tables to SCHEMA.
 
 import json
 import sqlite3
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from slangking.sources.base import Post
@@ -56,10 +56,12 @@ CREATE INDEX IF NOT EXISTS api_usage_day ON api_usage (day, platform);
 -- Terms that passed the safety filter. Unsafe terms never get a row here.
 CREATE TABLE IF NOT EXISTS terms (
     term          TEXT PRIMARY KEY,
-    status        TEXT NOT NULL,  -- 'candidate' for now; lifecycle states come in Stage 5
+    status        TEXT NOT NULL,  -- candidate | accepted | watchlist | discarded
     first_seen    TEXT NOT NULL,
     last_seen     TEXT NOT NULL,
-    scout_reason  TEXT NOT NULL
+    scout_reason  TEXT NOT NULL,
+    status_reason TEXT NOT NULL DEFAULT '',
+    status_day    TEXT
 );
 
 -- Which posts use which term (only posts that passed the word list).
@@ -92,39 +94,54 @@ CREATE TABLE IF NOT EXISTS investigations (
     confidence     REAL    NOT NULL,  -- 0..1
     evidence_note  TEXT    NOT NULL,
     example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id"
+    evidence_posts TEXT    NOT NULL DEFAULT '[]',  -- every post it read (for the Verifier)
     posts_read     INTEGER NOT NULL,
     tool_rounds    INTEGER NOT NULL,
     model          TEXT    NOT NULL,
     created_at     TEXT    NOT NULL
 );
 
--- One row per Skeptic verdict, so the whole Investigator <-> Skeptic debate is kept.
-CREATE TABLE IF NOT EXISTS reviews (
-    id           INTEGER PRIMARY KEY,
-    term         TEXT    NOT NULL REFERENCES terms (term),
-    day          TEXT    NOT NULL,
-    round        INTEGER NOT NULL,
-    decision     TEXT    NOT NULL,  -- pass | reject | challenge
-    reason       TEXT    NOT NULL,  -- none | typo | one_person | bot_or_spam | ...
-    explanation  TEXT    NOT NULL,
-    objection    TEXT    NOT NULL,
-    outcome      TEXT    NOT NULL,  -- passed | rejected | challenged | unresolved
-    model        TEXT    NOT NULL,
-    created_at   TEXT    NOT NULL
+-- One row per Verifier run on a term.
+CREATE TABLE IF NOT EXISTS verifications (
+    id                    INTEGER PRIMARY KEY,
+    term                  TEXT    NOT NULL,
+    day                   TEXT    NOT NULL,
+    mode                  TEXT    NOT NULL,  -- agent | fixed | none
+    verdict               TEXT    NOT NULL,  -- accept | reject | disputed
+    reason                TEXT    NOT NULL,
+    checks                TEXT    NOT NULL,  -- JSON list of checks (name, measured, ...)
+    reinvestigate_request TEXT,
+    tool_calls            INTEGER NOT NULL,
+    api_calls             INTEGER NOT NULL,
+    input_tokens          INTEGER NOT NULL,
+    output_tokens         INTEGER NOT NULL,
+    cost_usd              REAL    NOT NULL,
+    latency_ms            INTEGER NOT NULL,
+    created_at            TEXT    NOT NULL
 );
 
--- Mainstream lookups (cache + evidence). Never public.
-CREATE TABLE IF NOT EXISTS mainstream_checks (
-    id             INTEGER PRIMARY KEY,
-    term           TEXT    NOT NULL,
-    day            TEXT    NOT NULL,
-    mainstream     INTEGER NOT NULL,  -- 0 or 1
-    earliest_date  TEXT,
-    sources        TEXT    NOT NULL,  -- JSON list of URLs
-    summary        TEXT    NOT NULL,
-    searches       INTEGER NOT NULL,  -- paid web searches used
-    checked_by     TEXT    NOT NULL,
-    created_at     TEXT    NOT NULL
+-- One row per Verifier tool call: which tool, why, what it measured, what it cost.
+CREATE TABLE IF NOT EXISTS verifier_tool_calls (
+    id               INTEGER PRIMARY KEY,
+    verification_id  INTEGER NOT NULL REFERENCES verifications (id),
+    tool             TEXT    NOT NULL,
+    why              TEXT    NOT NULL,
+    measured         TEXT    NOT NULL,
+    effect           TEXT    NOT NULL,
+    api_calls        INTEGER NOT NULL,
+    input_tokens     INTEGER NOT NULL,
+    output_tokens    INTEGER NOT NULL,
+    latency_ms       INTEGER NOT NULL
+);
+
+-- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
+CREATE TABLE IF NOT EXISTS lookup_cache (
+    id          INTEGER PRIMARY KEY,
+    kind        TEXT    NOT NULL,  -- web | entity | arxiv
+    query       TEXT    NOT NULL,
+    day         TEXT    NOT NULL,
+    result      TEXT    NOT NULL,  -- JSON
+    created_at  TEXT    NOT NULL
 );
 """
 
@@ -394,6 +411,7 @@ def save_investigation(
     confidence: float,
     evidence_note: str,
     example_keys: list[str],
+    evidence_keys: list[str],
     posts_read: int,
     tool_rounds: int,
     model: str,
@@ -401,8 +419,8 @@ def save_investigation(
 ) -> None:
     conn.execute(
         "INSERT INTO investigations (term, day, meaning, usage, confidence, evidence_note,"
-        " example_posts, posts_read, tool_rounds, model, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " example_posts, evidence_posts, posts_read, tool_rounds, model, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             term,
             day.isoformat(),
@@ -411,6 +429,7 @@ def save_investigation(
             confidence,
             evidence_note,
             json.dumps(example_keys),
+            json.dumps(evidence_keys),
             posts_read,
             tool_rounds,
             model,
@@ -433,63 +452,98 @@ def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
     return out
 
 
-def save_review(conn: sqlite3.Connection, **row) -> None:
-    conn.execute(
-        "INSERT INTO reviews (term, day, round, decision, reason, explanation, objection,"
-        " outcome, model, created_at) VALUES (:term, :day, :round, :decision, :reason,"
-        " :explanation, :objection, :outcome, :model, :created_at)",
-        {**row, "day": row["day"].isoformat()},
+def save_verification(conn: sqlite3.Connection, tool_calls_log: list[dict], **row) -> int:
+    """Store one Verifier run and its tool calls. Returns the verification id."""
+    cur = conn.execute(
+        "INSERT INTO verifications (term, day, mode, verdict, reason, checks,"
+        " reinvestigate_request, tool_calls, api_calls, input_tokens, output_tokens, cost_usd,"
+        " latency_ms, created_at) VALUES (:term, :day, :mode, :verdict, :reason, :checks,"
+        " :reinvestigate_request, :tool_calls, :api_calls, :input_tokens, :output_tokens,"
+        " :cost_usd, :latency_ms, :created_at)",
+        {**row, "day": row["day"].isoformat(), "checks": json.dumps(row["checks"])},
+    )
+    vid = cur.lastrowid
+    conn.executemany(
+        "INSERT INTO verifier_tool_calls (verification_id, tool, why, measured, effect,"
+        " api_calls, input_tokens, output_tokens, latency_ms) VALUES (:vid, :tool, :why,"
+        " :measured, :effect, :api_calls, :input_tokens, :output_tokens, :latency_ms)",
+        [{**c, "vid": vid, "measured": str(c["measured"])} for c in tool_calls_log],
     )
     conn.commit()
+    return vid
 
 
-def latest_verdicts(conn: sqlite3.Connection) -> dict[str, dict]:
-    """term -> its most recent Skeptic verdict."""
+def latest_verifications(conn: sqlite3.Connection) -> dict[str, dict]:
+    """term -> its most recent Verifier run (checks parsed)."""
     rows = conn.execute(
-        "SELECT * FROM reviews r WHERE id = (SELECT MAX(id) FROM reviews WHERE term = r.term)"
+        "SELECT * FROM verifications v WHERE id = (SELECT MAX(id) FROM verifications"
+        " WHERE term = v.term)"
     ).fetchall()
-    return {r["term"]: dict(r) for r in rows}
+    out = {}
+    for r in rows:
+        item = dict(r)
+        item["checks"] = json.loads(item["checks"])
+        out[r["term"]] = item
+    return out
 
 
-def reviewed_terms(conn: sqlite3.Connection) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT DISTINCT term FROM reviews")}
-
-
-def debate_for(conn: sqlite3.Connection, term: str) -> list[dict]:
+def tool_calls_for(conn: sqlite3.Connection, verification_id: int) -> list[dict]:
     rows = conn.execute(
-        "SELECT round, decision, reason, explanation, objection, outcome, day FROM reviews"
-        " WHERE term = ? ORDER BY id",
-        (term,),
+        "SELECT * FROM verifier_tool_calls WHERE verification_id = ? ORDER BY id",
+        (verification_id,),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def recent_mainstream_check(
-    conn: sqlite3.Connection, term: str, day: date, max_age_days: int
-) -> dict | None:
-    """The latest lookup for `term` made at most `max_age_days` before `day`, if any."""
+def latest_reports(conn: sqlite3.Connection) -> dict[str, dict]:
+    """term -> its latest investigation as a Verifier report (meaning, evidence, examples)."""
+    out = {}
+    for term, inv in _latest_investigations(conn).items():
+        out[term] = {
+            "meaning": inv["meaning"],
+            "confidence": inv["confidence"],
+            "evidence": json.loads(inv["evidence_posts"]),
+            "examples": _texts(conn, json.loads(inv["example_posts"])),
+        }
+    return out
+
+
+def set_status(conn: sqlite3.Connection, term: str, status: str, reason: str, day: date) -> None:
+    conn.execute(
+        "UPDATE terms SET status = ?, status_reason = ?, status_day = ? WHERE term = ?",
+        (status, reason, day.isoformat(), term),
+    )
+    conn.commit()
+
+
+def terms_with_status(conn: sqlite3.Connection, status: str) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT term FROM terms WHERE status = ?", (status,))}
+
+
+def remove_term(conn: sqlite3.Connection, term: str) -> None:
+    """Take an unsafe term out of every public table (it stays only in safety_checks)."""
+    conn.execute("DELETE FROM term_posts WHERE term = ?", (term,))
+    conn.execute("DELETE FROM investigations WHERE term = ?", (term,))
+    conn.execute("DELETE FROM terms WHERE term = ?", (term,))
+    conn.commit()
+
+
+def cached_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, max_age_days: int):
+    """The latest cached result for (kind, query) at most max_age_days old, or None."""
     row = conn.execute(
-        "SELECT * FROM mainstream_checks WHERE term = ? AND day <= ? ORDER BY id DESC LIMIT 1",
-        (term, day.isoformat()),
+        "SELECT day, result FROM lookup_cache WHERE kind = ? AND query = ? AND day <= ?"
+        " ORDER BY id DESC LIMIT 1",
+        (kind, query, day.isoformat()),
     ).fetchone()
     if row is None or (day - date.fromisoformat(row["day"])).days > max_age_days:
         return None
-    item = dict(row)
-    item["sources"] = json.loads(item["sources"])
-    return item
+    return json.loads(row["result"])
 
 
-def save_mainstream_check(conn: sqlite3.Connection, **row) -> None:
+def save_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, result) -> None:
     conn.execute(
-        "INSERT INTO mainstream_checks (term, day, mainstream, earliest_date, sources, summary,"
-        " searches, checked_by, created_at) VALUES (:term, :day, :mainstream, :earliest_date,"
-        " :sources, :summary, :searches, :checked_by, :created_at)",
-        {
-            **row,
-            "day": row["day"].isoformat(),
-            "mainstream": int(row["mainstream"]),
-            "sources": json.dumps(row["sources"]),
-        },
+        "INSERT INTO lookup_cache (kind, query, day, result, created_at) VALUES (?, ?, ?, ?, ?)",
+        (kind, query, day.isoformat(), json.dumps(result), datetime.now(UTC).isoformat()),
     )
     conn.commit()
 
@@ -501,7 +555,8 @@ def term_author_stats(conn: sqlite3.Connection, term: str, until: date) -> list[
     and are never returned to the LLM or the API.
     """
     rows = conn.execute(
-        "SELECT author_handle, author_created_at, created_at, text, collected_on FROM posts"
+        "SELECT platform, id, author_handle, author_created_at, created_at, text, collected_on,"
+        " query FROM posts"
         " WHERE LOWER(text) LIKE ? ESCAPE '\\' AND collected_on <= ?",
         ("%" + _escape_like(term.lower()) + "%", until.isoformat()),
     ).fetchall()
@@ -523,7 +578,7 @@ def posts_per_day(conn: sqlite3.Connection, since: date, until: date) -> dict[st
 # --- Never author handles (we return counts, not who).
 
 _TERM_STATS = (
-    "SELECT t.term, t.first_seen, t.last_seen,"
+    "SELECT t.term, t.first_seen, t.last_seen, t.status, t.status_reason,"
     " COUNT(DISTINCT p.collected_on) AS days_seen,"
     " COUNT(DISTINCT p.author_handle) AS accounts"
     " FROM terms t"
@@ -536,11 +591,9 @@ def term_summaries(conn: sqlite3.Connection) -> list[dict]:
     """Every candidate term with its stats and latest investigation (if any)."""
     rows = conn.execute(_TERM_STATS + " GROUP BY t.term").fetchall()
     latest = _latest_investigations(conn)
-    verdicts = latest_verdicts(conn)
     out = []
     for r in rows:
         item = _with_investigation(conn, dict(r), latest.get(r["term"]))
-        _add_verdict(item, verdicts.get(r["term"]))
         item["example"] = item.pop("examples")[0] if item["examples"] else None
         out.append(item)
     out.sort(key=lambda t: (t["last_seen"], t["accounts"]), reverse=True)
@@ -552,8 +605,9 @@ def term_detail(conn: sqlite3.Connection, term: str, max_examples: int = 5) -> d
     if row is None:
         return None
     item = _with_investigation(conn, dict(row), _latest_investigations(conn).get(term))
-    _add_verdict(item, latest_verdicts(conn).get(term))
-    item["debate"] = debate_for(conn, term)
+    verification = latest_verifications(conn).get(term)
+    item["checks"] = verification["checks"] if verification else []
+    item["verifier_mode"] = verification["mode"] if verification else None
     # Top up the investigation's examples with other linked posts, all distinct texts.
     more = conn.execute(
         "SELECT DISTINCT p.text FROM term_posts tp"
@@ -582,13 +636,6 @@ def term_stats(conn: sqlite3.Connection, term: str) -> dict:
     """Days seen and distinct accounts among the term's linked posts."""
     row = conn.execute(_TERM_STATS + " WHERE t.term = ? GROUP BY t.term", (term,)).fetchone()
     return dict(row) if row else {"days_seen": 0, "accounts": 0}
-
-
-def _add_verdict(item: dict, verdict: dict | None) -> None:
-    """The debate's final outcome: passed, rejected, unresolved (None = not reviewed yet)."""
-    item["verdict"] = verdict["outcome"] if verdict else None
-    item["verdict_reason"] = verdict["reason"] if verdict else None
-    item["verdict_explanation"] = verdict["explanation"] if verdict else None
 
 
 def _latest_investigations(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:

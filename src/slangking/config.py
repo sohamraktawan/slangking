@@ -54,16 +54,30 @@ class Settings(BaseSettings):
     review_min_days: int = Field(default=3, ge=1)
     review_min_accounts: int = Field(default=5, ge=1)
 
-    # --- Skeptic + debate (Stage 5) ---
-    skeptic_posts_per_term: int = Field(default=20, ge=1)
-    skeptic_max_rounds: int = Field(default=4, ge=1)  # tool rounds per Skeptic run
-    max_debate_rounds: int = Field(default=3, ge=1)  # Investigator <-> Skeptic rounds
-
-    # --- Mainstream check ---
-    mainstream_checker: Literal["mock", "web"] = "mock"  # web = Anthropic web search (paid)
-    mainstream_max_searches: int = Field(default=1, ge=1)  # web searches per lookup ($0.01 each)
-    mainstream_cache_days: int = Field(default=7, ge=0)  # reuse a lookup for this many days
-    mainstream_domains_path: Path = Path("config/mainstream_domains.txt")
+    # --- Verifier (Stage 5) ---
+    verifier_mode: Literal["agent", "fixed", "none"] = "agent"  # evaluation switch
+    verifier_lookups: Literal["mock", "live"] = "mock"  # web / Wikipedia / arXiv: fake or real
+    verifier_max_tool_calls: int = Field(default=6, ge=0)  # per term
+    verifier_fresh_posts: int = Field(default=20, ge=1)  # per term
+    verifier_max_cost_usd: float = Field(default=0.03, ge=0)  # per term (LLM + searches)
+    verifier_max_rounds: int = Field(default=4, ge=1)  # LLM turns in the agent loop
+    reinvestigate_max: int = Field(default=1, ge=0)  # targeted re-checks per term
+    # Mandatory check: share of usage posts from the top 3 accounts. Above this is fatal.
+    concentration_max_top3: float = Field(default=0.60, gt=0, le=1)
+    # Tool thresholds
+    web_pages_fatal: int = Field(default=3, ge=1)  # explainer pages for this meaning
+    arxiv_weak: int = Field(default=3, ge=1)  # papers mentioning the term
+    arxiv_fatal: int = Field(default=20, ge=1)
+    fresh_min_posts: int = Field(default=5, ge=1)
+    meaning_fit_min: float = Field(default=0.5, ge=0, le=1)
+    meaning_consistency_min: float = Field(default=0.7, ge=0, le=1)  # share using the top sense
+    lookup_cache_days: int = Field(default=7, ge=0)
+    web_max_searches: int = Field(default=1, ge=1)  # web searches per lookup
+    web_domains_path: Path = Path("config/web_domains.txt")
+    # Prices, for the per-term cost budget (Claude Haiku 5.5 and web search, 2026-12-01)
+    llm_input_usd_per_mtok: float = 0.10
+    llm_output_usd_per_mtok: float = 0.50
+    web_search_usd: float = 0.01
 
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")

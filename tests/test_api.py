@@ -31,9 +31,18 @@ def client(tmp_path: Path) -> TestClient:
     )
     db.save_investigation(
         conn, "context goblin", date(2026, 11, 10), "stuffs too much context", "noun",
-        0.6, "2 posts", ["x:1"], 2, 2, "fake", "2026-11-10T00:00:00",
+        0.6, "2 posts", ["x:1"], ["x:1", "x:2"], 2, 2, "fake", "2026-11-10T00:00:00",
     )  # fmt: skip
     db.log_safety_check(conn, "blockedterm", True, "slur", "r", "fake", "t")
+    db.set_status(conn, "context goblin", "accepted", "all checks fine", date(2026, 11, 10))
+    db.save_verification(
+        conn, [], term="context goblin", day=date(2026, 11, 10), mode="agent", verdict="accept",
+        reason="all checks fine", reinvestigate_request=None, tool_calls=0, api_calls=0,
+        input_tokens=0, output_tokens=0, cost_usd=0.0, latency_ms=1, created_at="t",
+        checks=[{"name": "account_concentration", "measured": 0.4, "threshold": "> 60% fatal",
+                 "evidence": ["2 usage posts from 2 accounts; top 3 wrote 2", "x:1"],
+                 "effect": "ok", "note": ""}],
+    )  # fmt: skip
     conn.close()
     return TestClient(create_app(path, mock=True))
 
@@ -46,12 +55,15 @@ def test_list_terms(client: TestClient) -> None:
     assert goblin["accounts"] == 2 and goblin["days_seen"] == 2
     assert goblin["example"] == "i'm a context goblin"
     assert terms["evalbaiting"]["confidence"] is None  # not investigated yet
+    assert goblin["status"] == "accepted" and terms["evalbaiting"]["status"] == "candidate"
     assert terms["evalbaiting"]["example"] == "big evalbaiting energy"
 
 
 def test_term_detail(client: TestClient) -> None:
     d = client.get("/api/terms/Context Goblin").json()  # case doesn't matter
     assert d["usage"] == "noun"
+    assert d["status_reason"] == "all checks fine" and d["verifier_mode"] == "agent"
+    assert d["checks"][0]["name"] == "account_concentration"
     assert d["examples"] == ["i'm a context goblin", "context goblin hours"]
     assert d["posts_per_day"] == [
         {"day": "2026-11-09", "posts": 1},
@@ -85,4 +97,7 @@ def test_api_connection_is_read_only(tmp_path: Path) -> None:
     db.connect(path).close()
     ro = open_readonly(path)  # the same function the API uses for every request
     with pytest.raises(sqlite3.OperationalError, match="readonly"):
-        ro.execute("INSERT INTO terms VALUES ('x', 'candidate', 'a', 'b', 'c')")
+        ro.execute(
+            "INSERT INTO terms (term, status, first_seen, last_seen, scout_reason)"
+            " VALUES ('x', 'candidate', 'a', 'b', 'c')"
+        )

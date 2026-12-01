@@ -1,5 +1,6 @@
 """Command-line interface: `uv run slangking --help`."""
 
+import threading
 import time
 from datetime import UTC, date, datetime
 from typing import Annotated
@@ -15,14 +16,8 @@ from slangking.config import Provider, Settings, get_settings
 from slangking.graph import Context, build_graph
 from slangking.investigator import investigate as run_investigator
 from slangking.llm import get_chat_model
-from slangking.mainstream import (
-    MainstreamChecker,
-    MockMainstream,
-    WebMainstream,
-    checked_lookup,
-    load_domains,
-)
-from slangking.review import ReviewKit, run_review
+from slangking.lookups import Lookups, load_domains, make_lookups
+from slangking.pipeline import PipelineKit, run_pipeline
 from slangking.safety import load_blocklist
 from slangking.scout import run_scout, same_term
 from slangking.sources.mock import (
@@ -32,6 +27,8 @@ from slangking.sources.mock import (
     PLANTED_TERMS,
     MockSource,
 )
+from slangking.verifier import Report, VerifierKit
+from slangking.verifier import verify as run_verifier
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
@@ -122,10 +119,13 @@ def usage(day: DayOpt = None) -> None:
 
 @app.command()
 def daily(day: DayOpt = None) -> None:
-    """The daily pipeline: collect -> scout -> safety -> review (a LangGraph graph)."""
+    """The daily pipeline: collect -> scout -> safety -> review (a LangGraph graph).
+
+    review = investigate -> verify -> accepted / discarded / watchlist, per eligible term."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
+    lock = threading.Lock()
     x, bluesky = _sources(settings, conn)
     context = Context(
         conn=conn,
@@ -137,8 +137,9 @@ def daily(day: DayOpt = None) -> None:
         communities=load_communities(settings.communities_path),
         blocklist=load_blocklist(settings.blocklist_path),
         investigator=_models(settings),
-        skeptic=_models(settings),
-        checker=_checker(settings, conn),
+        verifier=_models(settings),
+        lookups=_lookups(settings, conn, lock),
+        lock=lock,
     )
     before = db.last_llm_call_id(conn)
     state = build_graph().invoke({"day": d}, context=context)
@@ -220,7 +221,7 @@ def investigations(day: DayOpt = None) -> None:
 
     typer.echo(f"Investigations on {d}:")
     conn = db.connect(settings.database)
-    verdicts = db.latest_verdicts(conn)
+    statuses = {t["term"]: t for t in db.term_summaries(conn)}
     conn.close()
     for r in rows:
         typer.echo(
@@ -230,9 +231,9 @@ def investigations(day: DayOpt = None) -> None:
         typer.echo(f"    usage:   {r['usage']}")
         for ex in r["examples"][:2]:
             typer.echo(f"    e.g.     {ex[:90]}")
-        verdict = verdicts.get(r["term"])
-        if verdict:
-            typer.echo(f"    verdict: {_verdict_text(verdict)}")
+        status = statuses.get(r["term"])
+        if status:
+            typer.echo(f"    status:  {status['status']} {status['status_reason'][:100]}")
         if settings.use_mock_sources:
             typer.echo(f"    answer key: {_answer_key(r['term'])}")
     if not rows:
@@ -240,65 +241,122 @@ def investigations(day: DayOpt = None) -> None:
 
 
 @app.command()
-def review(term: str, day: DayOpt = None) -> None:
-    """Run the Investigator <-> Skeptic debate on one term, printing every step."""
+def verify(
+    term: str,
+    day: DayOpt = None,
+    mode: Annotated[
+        str | None, typer.Option(help="Override VERIFIER_MODE: agent | fixed | none.")
+    ] = None,
+) -> None:
+    """Investigate and verify one candidate term, printing every step and every check."""
     settings = get_settings()
+    if mode:
+        settings = settings.model_copy(update={"verifier_mode": mode})
     d = _day(day)
     term = term.lower()
     conn = db.connect(settings.database)
     if term not in db.known_terms(conn):
         raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
+    lock = threading.Lock()
     _, bluesky = _sources(settings, conn)
-    kit = ReviewKit(
+    kit = PipelineKit(
         conn,
         settings,
         _models(settings),
         _models(settings),
         bluesky,
         load_blocklist(settings.blocklist_path),
-        _checker(settings, conn),
+        _lookups(settings, conn, lock),
+        lock,
     )
     before = db.last_llm_call_id(conn)
-    outcome = run_review(kit, term, d, on_step=_print_debate_step)
+    outcome = run_pipeline(kit, term, d, on_step=_print_labelled_step)
 
     typer.echo(f"\nOutcome: {outcome}")
-    for r in db.debate_for(conn, term):
-        if r["day"] == d.isoformat():
-            typer.echo(f"  round {r['round']}: {_verdict_text(r)}")
+    v = db.latest_verifications(conn).get(term)
+    if v:
+        typer.echo(f"Verifier ({v['mode']}): {v['verdict']}. {v['reason']}")
+        for c in v["checks"]:
+            typer.echo(f"  {c['effect']:<9} {c['name']:<22} {str(c['measured'])[:60]}")
+            typer.echo(
+                f"            threshold: {c['threshold']}; evidence: {c['evidence'][0][:70]}"
+            )
+        typer.echo(
+            f"  {v['tool_calls']} tool calls, {v['api_calls']} API calls, "
+            f"${v['cost_usd']:.4f}, {v['latency_ms']} ms"
+        )
+        for call in db.tool_calls_for(conn, v["id"]):
+            typer.echo(f"  - {call['tool']}: {call['why']} ({call['latency_ms']} ms)")
     if settings.use_mock_sources:
         typer.echo(f"Answer key: {_answer_key(term)}")
     _print_llm_usage(conn, before)
     conn.close()
 
 
-@app.command()
-def mainstream(
-    term: str,
-    day: DayOpt = None,
-    web: Annotated[
-        bool, typer.Option(help="Use the paid web checker, whatever the setting.")
-    ] = False,
-    fresh: Annotated[bool, typer.Option(help="Ignore cached lookups.")] = False,
-) -> None:
-    """Is a term already mainstream? Uses MAINSTREAM_CHECKER (mock or web search)."""
+@app.command("verifier-eval")
+def verifier_eval(day: DayOpt = None) -> None:
+    """Compare VERIFIER_MODE agent / fixed / none on the same reports (real LLM calls).
+
+    Uses each term's latest investigation as the report. Statuses are not changed; every
+    run is still logged in `verifications` (with its mode) for later evals.
+    """
     settings = get_settings()
-    if web:
-        settings = settings.model_copy(update={"mainstream_checker": "web"})
     d = _day(day)
     conn = db.connect(settings.database)
-    before = db.last_llm_call_id(conn)
-    checker = _checker(settings, conn)
-    cache_days = -1 if fresh else settings.mainstream_cache_days
-    r = checked_lookup(conn, checker, term.lower(), d, cache_days)
-    typer.echo(
-        f"{term}: mainstream = {'yes' if r.mainstream else 'no'}   (checker: {checker.name})"
+    lock = threading.Lock()
+    _, bluesky = _sources(settings, conn)
+    reports = db.latest_reports(conn)
+    typer.echo(f"{'term':<20}{'mode':<7}{'verdict':<10}{'tools':>6}{'cost $':>9}{'ms':>8}  reason")
+    for term, r in reports.items():
+        for mode in ("none", "fixed", "agent"):  # agent last: the page shows its checks
+            s = settings.model_copy(update={"verifier_mode": mode})
+            kit = VerifierKit(
+                conn, s, _models(s), bluesky, load_blocklist(s.blocklist_path),
+                _lookups(s, conn, lock), lock,
+            )  # fmt: skip
+            report = Report(term, r["meaning"], r["confidence"], r["evidence"], r["examples"])
+            result = run_verifier(kit, report, d)
+            v = db.latest_verifications(conn)[term]
+            typer.echo(
+                f"{term[:19]:<20}{mode:<7}{result.verdict:<10}{v['tool_calls']:>6}"
+                f"{v['cost_usd']:>9.4f}{v['latency_ms']:>8}  {result.reason[:60]}"
+            )
+    conn.close()
+
+
+@app.command()
+def lookup(
+    kind: Annotated[str, typer.Argument(help="web | entity | arxiv")],
+    term: str,
+    meaning: Annotated[str, typer.Option(help="Claimed meaning (for web).")] = "",
+    live: Annotated[bool, typer.Option(help="Use the real services (web search is paid).")] = False,
+    day: DayOpt = None,
+) -> None:
+    """Run one Verifier lookup directly, for checking the services. Not cached."""
+    settings = get_settings()
+    if live:
+        settings = settings.model_copy(update={"verifier_lookups": "live"})
+    conn = db.connect(settings.database)
+    lookups = _lookups(
+        settings.model_copy(update={"lookup_cache_days": -1}), conn, threading.Lock()
     )
-    typer.echo(f"  {r.summary}")
-    if r.earliest_date:
-        typer.echo(f"  earliest: {r.earliest_date}")
-    for url in r.sources:
-        typer.echo(f"  source: {url}")
-    _print_llm_usage(conn, before)
+    d, term = _day(day), term.lower()
+    if kind == "web":
+        r = lookups.web(term, meaning or "(no meaning given)", d)
+        typer.echo(f"{len(r.pages)} pages ({r.query_note}); searches: {r.usage.searches}")
+        for p in r.pages:
+            typer.echo(f"  {'same' if p.same_meaning else 'other'} meaning  {p.date}  {p.url}")
+    elif kind == "entity":
+        found, _ = lookups.entity(term, d)
+        for e in found:
+            typer.echo(f"  {e['label']}: {e['description'][:80]}  {e['url']}")
+    elif kind == "arxiv":
+        result, _ = lookups.arxiv(term, d)
+        typer.echo(f"{result['total']} papers")
+        for p in result["papers"]:
+            typer.echo(f"  arXiv:{p['id']} {p['title'][:90]}")
+    else:
+        raise typer.BadParameter("kind must be web, entity or arxiv")
     conn.close()
 
 
@@ -362,30 +420,21 @@ def _models(settings: Settings) -> Models:
     )
 
 
-def _checker(settings: Settings, conn) -> MainstreamChecker:
-    if settings.mainstream_checker == "mock":
-        return MockMainstream()
-    if settings.llm_provider != "anthropic":
-        raise typer.BadParameter("MAINSTREAM_CHECKER=web uses Anthropic web search.")
-    return WebMainstream(
+def _lookups(settings: Settings, conn, lock: threading.Lock) -> Lookups:
+    if settings.verifier_lookups == "live" and settings.llm_provider != "anthropic":
+        raise typer.BadParameter("Live web lookups use Anthropic web search (LLM_PROVIDER).")
+    return make_lookups(
         conn,
+        settings.verifier_lookups,
         get_chat_model(settings, effort="low"),
-        (settings.llm_provider, settings.model_name),
-        load_domains(settings.mainstream_domains_path),
-        settings.mainstream_max_searches,
+        load_domains(settings.web_domains_path),
+        settings.web_max_searches,
+        settings.lookup_cache_days,
+        lock,
     )
 
 
-def _verdict_text(r) -> str:
-    text = {"pass": "✓ passed", "reject": f"✗ rejected ({r['reason']})"}.get(
-        r["decision"], "? challenged"
-    )
-    if r["outcome"] == "unresolved":
-        text = "? unresolved"
-    return f"{text}: {r['explanation']}"
-
-
-def _print_debate_step(who: str, node: str, update: dict) -> None:
+def _print_labelled_step(who: str, node: str, update: dict) -> None:
     typer.echo(f"[{who}]", nl=False)
     _print_step(node, update)
 

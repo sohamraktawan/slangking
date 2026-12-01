@@ -49,5 +49,8 @@ def _collect_one(
     for fetch, arg in calls:
         posts = fetch(arg, per_call, day, c.name)
         result.posts_read += len(posts)
-        result.new_posts += db.save_posts(conn, posts, day, c.name, arg)
+        # Timelines of our curated accounts are labelled "@handle": we read ~equal numbers
+        # of posts from each, so they are oversampled compared with searched posts.
+        label = f"@{arg}" if fetch == x.user_posts else arg
+        result.new_posts += db.save_posts(conn, posts, day, c.name, label)
     return result
