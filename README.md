@@ -7,7 +7,7 @@ The headline metric is **lead time**: how many days before a term goes mainstrea
 flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md). How the code is built:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-**Status:** Stage 4 (web page). Runs on generated mock posts until X keys are set up.
+**Status:** Stage 5, part 1 (Skeptic agent + debate). Runs on generated mock posts until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
@@ -57,10 +57,12 @@ uv run slangking candidates --date 2026-11-10  # the clean candidate list for th
 uv run slangking scout-eval --date 2026-11-10  # mock only: planted terms found by the Scout
 uv run slangking investigations --date 2026-11-10       # meanings, confidence, examples
 uv run slangking investigate "context goblin" --date 2026-11-10  # one term, step-by-step trace
+uv run slangking review "tensored" --date 2026-11-10    # Investigator <-> Skeptic debate, traced
+uv run slangking mainstream "rizz" --web                 # one paid web-search lookup
 ```
 
 ```
-START -> collect -> scout -> safety -> investigate -> END      (src/slangking/graph.py)
+START -> collect -> scout -> safety -> review -> END      (src/slangking/graph.py)
 ```
 
 - **collect** (plain code): see above.
@@ -72,19 +74,24 @@ START -> collect -> scout -> safety -> investigate -> END      (src/slangking/gr
   are never linked. Every decision is stored in `safety_checks` (future training data for a
   fine-tuned safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
 
-- **investigate** (an agent, `src/slangking/investigator.py`): for each new candidate, a
-  small LangGraph loop. The LLM picks tools (`get_history`, `search_stored_posts`,
-  `search_bluesky`, `get_replies`), and plain code stops the loop when the term's post budget
-  or max rounds run out. A final structured call writes the meaning, usage, example posts
-  (chosen only from posts it actually read) and a 0-1 confidence. No X reads yet: only stored
-  posts and Bluesky.
+- **review** (two agents, `src/slangking/review.py`): for each new candidate, a debate.
+  The **Investigator** works out the meaning; the **Skeptic** tries to prove it wrong (typo,
+  brand or name, one person's catchphrase, bot or spam, not slang, no agreed meaning, already
+  mainstream) with its own tools: author stats, usage per day, Bluesky, and a mainstream
+  check. It passes, rejects (with a reason) or challenges; a challenge sends its objection
+  back to the Investigator, up to 3 rounds, then "unresolved". Both agents run the same
+  hand-built LangGraph loop (`src/slangking/agent_loop.py`) with different prompts and tools.
 
 ```
-START -> agent -> should_continue? --yes--> tools -> agent
-                        | no
-                        v
-                     conclude -> END
+START -> investigate -> skeptic --pass/reject--> END
+              ^             |
+              +-- challenge (objection), up to 3 rounds
 ```
+
+- **Mainstream check:** `MAINSTREAM_CHECKER=mock` (default) or `web`: one Claude call with
+  Anthropic's web search, limited to credible dictionary and news domains
+  (`config/mainstream_domains.txt`). Only sources that really came back from the search count.
+  Lookups are cached for 7 days. Cost: $10 per 1,000 searches plus about 15K input tokens.
 
 Every LLM call's tokens are logged to `llm_calls`. Haiku runs at `effort: low` and with
 `json_schema` structured output, the cheaper of the two methods in our test.
@@ -149,11 +156,17 @@ src/slangking/
 ├── prompts.py      # system prompts
 ├── scout.py        # Scout: finds candidate terms (one LLM step)
 ├── safety.py       # word list + LLM safety check
-├── investigator.py        # Investigator agent (hand-built LangGraph loop)
+├── agent_loop.py          # the hand-built LangGraph agent loop both agents use
+├── investigator.py        # Investigator agent
 ├── investigator_tools.py  # its tools + per-term evidence/budget tracker
+├── skeptic.py             # Skeptic agent
+├── skeptic_tools.py       # its tools: author stats, usage per day, Bluesky, mainstream
+├── review.py              # the Investigator <-> Skeptic debate (a graph of two agents)
+├── mainstream.py          # mainstream checkers: mock + web search
 ├── graph.py        # the daily LangGraph graph
 ├── api.py          # FastAPI: read-only JSON API + serves the page
 ├── web/index.html  # the web page (plain HTML + JS)
 └── cli.py          # init-db, ping, collect, usage, daily, candidates,
-                    #   scout-eval, investigate, investigations, serve
+                    #   scout-eval, investigate, investigations, review,
+                    #   mainstream, serve
 ```

@@ -7,17 +7,31 @@ from typing import Annotated
 import typer
 
 from slangking import db
+from slangking.agent_loop import Models
 from slangking.budget import BudgetGuard
 from slangking.collector import collect as run_collector
 from slangking.communities import load_communities
 from slangking.config import Provider, Settings, get_settings
 from slangking.graph import Context, build_graph
-from slangking.investigator import Models
 from slangking.investigator import investigate as run_investigator
 from slangking.llm import get_chat_model
+from slangking.mainstream import (
+    MainstreamChecker,
+    MockMainstream,
+    WebMainstream,
+    checked_lookup,
+    load_domains,
+)
+from slangking.review import ReviewKit, run_review
 from slangking.safety import load_blocklist
-from slangking.scout import run_scout
-from slangking.sources.mock import DECOY_NOTES, PLANTED_BY_TERM, PLANTED_TERMS, MockSource
+from slangking.scout import run_scout, same_term
+from slangking.sources.mock import (
+    DECOY_NOTES,
+    KNOWN_WORDS,
+    PLANTED_BY_TERM,
+    PLANTED_TERMS,
+    MockSource,
+)
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
@@ -108,7 +122,7 @@ def usage(day: DayOpt = None) -> None:
 
 @app.command()
 def daily(day: DayOpt = None) -> None:
-    """The daily pipeline: collect -> scout -> safety (a LangGraph graph)."""
+    """The daily pipeline: collect -> scout -> safety -> review (a LangGraph graph)."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
@@ -122,7 +136,9 @@ def daily(day: DayOpt = None) -> None:
         bluesky=bluesky,
         communities=load_communities(settings.communities_path),
         blocklist=load_blocklist(settings.blocklist_path),
-        investigator=_investigator_models(settings),
+        investigator=_models(settings),
+        skeptic=_models(settings),
+        checker=_checker(settings, conn),
     )
     before = db.last_llm_call_id(conn)
     state = build_graph().invoke({"day": d}, context=context)
@@ -132,7 +148,9 @@ def daily(day: DayOpt = None) -> None:
     typer.echo(f"  candidates     {len(state['candidates'])}")
     typer.echo(f"  kept           {len(state['kept'])}: {', '.join(state['kept'])}")
     typer.echo(f"  blocked        {len(state['blocked'])}")
-    typer.echo(f"  investigated   {len(state['investigated'])}: {', '.join(state['investigated'])}")
+    typer.echo(f"  reviewed       {len(state['reviewed'])}")
+    for term, outcome in state["reviewed"].items():
+        typer.echo(f"    {term:<22} {outcome}")
     _print_llm_usage(conn, before)
     conn.close()
 
@@ -166,11 +184,11 @@ def investigate(term: str, day: DayOpt = None) -> None:
         raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
     _, bluesky = _sources(settings, conn)
     before = db.last_llm_call_id(conn)
-    inv = run_investigator(
+    result = run_investigator(
         conn,
         term,
         d,
-        _investigator_models(settings),
+        _models(settings),
         bluesky,
         load_blocklist(settings.blocklist_path),
         posts_budget=settings.investigator_posts_per_term,
@@ -178,9 +196,10 @@ def investigate(term: str, day: DayOpt = None) -> None:
         on_step=_print_step,
     )
     typer.echo("")
-    if inv is None:
+    if result is None:
         typer.echo("No conclusion (no evidence found).")
     else:
+        inv = result.investigation
         typer.echo(f"Meaning:    {inv.meaning}")
         typer.echo(f"Usage:      {inv.usage}")
         typer.echo(f"Confidence: {inv.confidence:.2f}   ({inv.evidence_note})")
@@ -200,6 +219,9 @@ def investigations(day: DayOpt = None) -> None:
     conn.close()
 
     typer.echo(f"Investigations on {d}:")
+    conn = db.connect(settings.database)
+    verdicts = db.latest_verdicts(conn)
+    conn.close()
     for r in rows:
         typer.echo(
             f"\n  {r['term']}  (confidence {r['confidence']:.2f}, read {r['posts_read']} posts)"
@@ -208,10 +230,76 @@ def investigations(day: DayOpt = None) -> None:
         typer.echo(f"    usage:   {r['usage']}")
         for ex in r["examples"][:2]:
             typer.echo(f"    e.g.     {ex[:90]}")
+        verdict = verdicts.get(r["term"])
+        if verdict:
+            typer.echo(f"    verdict: {_verdict_text(verdict)}")
         if settings.use_mock_sources:
             typer.echo(f"    answer key: {_answer_key(r['term'])}")
     if not rows:
         typer.echo("  none")
+
+
+@app.command()
+def review(term: str, day: DayOpt = None) -> None:
+    """Run the Investigator <-> Skeptic debate on one term, printing every step."""
+    settings = get_settings()
+    d = _day(day)
+    term = term.lower()
+    conn = db.connect(settings.database)
+    if term not in db.known_terms(conn):
+        raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
+    _, bluesky = _sources(settings, conn)
+    kit = ReviewKit(
+        conn,
+        settings,
+        _models(settings),
+        _models(settings),
+        bluesky,
+        load_blocklist(settings.blocklist_path),
+        _checker(settings, conn),
+    )
+    before = db.last_llm_call_id(conn)
+    outcome = run_review(kit, term, d, on_step=_print_debate_step)
+
+    typer.echo(f"\nOutcome: {outcome}")
+    for r in db.debate_for(conn, term):
+        if r["day"] == d.isoformat():
+            typer.echo(f"  round {r['round']}: {_verdict_text(r)}")
+    if settings.use_mock_sources:
+        typer.echo(f"Answer key: {_answer_key(term)}")
+    _print_llm_usage(conn, before)
+    conn.close()
+
+
+@app.command()
+def mainstream(
+    term: str,
+    day: DayOpt = None,
+    web: Annotated[
+        bool, typer.Option(help="Use the paid web checker, whatever the setting.")
+    ] = False,
+    fresh: Annotated[bool, typer.Option(help="Ignore cached lookups.")] = False,
+) -> None:
+    """Is a term already mainstream? Uses MAINSTREAM_CHECKER (mock or web search)."""
+    settings = get_settings()
+    if web:
+        settings = settings.model_copy(update={"mainstream_checker": "web"})
+    d = _day(day)
+    conn = db.connect(settings.database)
+    before = db.last_llm_call_id(conn)
+    checker = _checker(settings, conn)
+    cache_days = -1 if fresh else settings.mainstream_cache_days
+    r = checked_lookup(conn, checker, term.lower(), d, cache_days)
+    typer.echo(
+        f"{term}: mainstream = {'yes' if r.mainstream else 'no'}   (checker: {checker.name})"
+    )
+    typer.echo(f"  {r.summary}")
+    if r.earliest_date:
+        typer.echo(f"  earliest: {r.earliest_date}")
+    for url in r.sources:
+        typer.echo(f"  source: {url}")
+    _print_llm_usage(conn, before)
+    conn.close()
 
 
 @app.command()
@@ -264,13 +352,42 @@ def scout_eval(
     conn.close()
 
 
-def _investigator_models(settings: Settings) -> Models:
+def _models(settings: Settings) -> Models:
+    """Models for an agent: the loop at default effort (real decisions), conclude at low."""
     return Models(
-        agent=get_chat_model(settings),  # default effort: picking tools is real reasoning
+        agent=get_chat_model(settings),
         conclude=get_chat_model(settings, effort="low"),
         provider=settings.llm_provider,
         name=settings.model_name,
     )
+
+
+def _checker(settings: Settings, conn) -> MainstreamChecker:
+    if settings.mainstream_checker == "mock":
+        return MockMainstream()
+    if settings.llm_provider != "anthropic":
+        raise typer.BadParameter("MAINSTREAM_CHECKER=web uses Anthropic web search.")
+    return WebMainstream(
+        conn,
+        get_chat_model(settings, effort="low"),
+        (settings.llm_provider, settings.model_name),
+        load_domains(settings.mainstream_domains_path),
+        settings.mainstream_max_searches,
+    )
+
+
+def _verdict_text(r) -> str:
+    text = {"pass": "✓ passed", "reject": f"✗ rejected ({r['reason']})"}.get(
+        r["decision"], "? challenged"
+    )
+    if r["outcome"] == "unresolved":
+        text = "? unresolved"
+    return f"{text}: {r['explanation']}"
+
+
+def _print_debate_step(who: str, node: str, update: dict) -> None:
+    typer.echo(f"[{who}]", nl=False)
+    _print_step(node, update)
 
 
 def _print_step(node: str, update: dict) -> None:
@@ -294,9 +411,16 @@ def _print_step(node: str, update: dict) -> None:
 
 
 def _answer_key(term: str) -> str:
-    if term in PLANTED_BY_TERM:
-        return PLANTED_BY_TERM[term].meaning
-    return DECOY_NOTES.get(term, "not planted (the Scout found it on its own)")
+    """Mock mode: what the term really is. Matches name variants ("tensored")."""
+    for key, planted in PLANTED_BY_TERM.items():
+        if same_term(term, key):
+            return planted.meaning
+    for key, note in DECOY_NOTES.items():
+        if same_term(term, key):
+            return note
+    if term in (w.lower() for w in KNOWN_WORDS):
+        return "decoy: an established word that people ask about"
+    return "not planted (the Scout found it on its own)"
 
 
 def _print_llm_usage(conn, after_id: int) -> None:

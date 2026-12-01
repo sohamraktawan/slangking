@@ -52,6 +52,10 @@ class StructuredReply:
     output_tokens: int
     latency_ms: int
 
+    @property
+    def usage(self) -> dict:
+        return {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}
+
 
 def ask_structured(
     llm: BaseChatModel, schema: type[BaseModel], system: str, user: str

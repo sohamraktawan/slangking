@@ -71,7 +71,7 @@ def test_agent_loop_runs_tools_then_concludes(conn, blocklist) -> None:
     steps: list[str] = []
     inv = _run(conn, blocklist, agent, steps=steps)
     assert steps == ["agent", "tools", "agent", "tools", "agent", "conclude"]
-    assert inv.meaning == "gaming benchmarks for hype"
+    assert inv.investigation.meaning == "gaming benchmarks for hype"
     row = conn.execute("SELECT * FROM investigations").fetchone()
     assert row["posts_read"] == 2 and row["tool_rounds"] == 3
     assert json.loads(row["example_posts"]) == ["x:1", "x:2"]

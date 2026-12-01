@@ -1,6 +1,6 @@
 """The main daily graph (LangGraph).
 
-    START -> collect -> scout -> safety -> investigate -> END
+    START -> collect -> scout -> safety -> review -> END
 
 How LangGraph works here:
 - State (DailyState): a dict that flows through the graph. Each node receives the
@@ -9,8 +9,9 @@ How LangGraph works here:
   LLMs, sources). Passed once at invoke(..., context=...) and read via runtime.context.
   Tests pass fakes here.
 - Nodes are plain functions. Being in a graph doesn't make something an agent.
-- The investigate node runs the Investigator, which is its own graph with a loop (an
-  agent), once per new term: "each agent is a subgraph, one main graph connects them".
+- The review node runs the debate (review.py) once per new term: the Investigator and the
+  Skeptic, each an agent with its own graph, going back and forth up to 3 rounds.
+  "Each agent is a subgraph; one main graph connects them".
 """
 
 import re
@@ -25,11 +26,13 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 
 from slangking import db
+from slangking.agent_loop import Models
 from slangking.budget import BudgetGuard
 from slangking.collector import CommunityResult, collect
 from slangking.communities import Community
 from slangking.config import Settings
-from slangking.investigator import Models, investigate
+from slangking.mainstream import MainstreamChecker
+from slangking.review import ReviewKit, run_review
 from slangking.safety import filter_candidates
 from slangking.scout import Candidate, run_scout
 
@@ -40,7 +43,7 @@ class DailyState(TypedDict, total=False):
     candidates: list[Candidate]  # set by scout
     kept: list[str]  # set by safety
     blocked: list[str]  # set by safety
-    investigated: list[str]  # set by investigate
+    reviewed: dict[str, str]  # term -> outcome, set by review
 
 
 @dataclass
@@ -54,6 +57,8 @@ class Context:
     communities: list[Community]
     blocklist: re.Pattern
     investigator: Models
+    skeptic: Models
+    checker: MainstreamChecker
 
 
 def collect_node(state: DailyState, runtime: Runtime[Context]) -> dict:
@@ -93,26 +98,31 @@ def safety_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     return {"kept": [c.term for c in kept], "blocked": blocked}
 
 
-def investigate_node(state: DailyState, runtime: Runtime[Context]) -> dict:
+def review_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     ctx = runtime.context
+    kit = ReviewKit(
+        ctx.conn,
+        ctx.settings,
+        ctx.investigator,
+        ctx.skeptic,
+        ctx.bluesky,
+        ctx.blocklist,
+        ctx.checker,
+    )
     s = ctx.settings
-    done_before = db.investigated_terms(ctx.conn)
-    todo = [t for t in state["kept"] if t not in done_before][: s.max_investigations_per_day]
-    investigated = []
-    for term in todo:
-        result = investigate(
-            ctx.conn,
-            term,
-            state["day"],
-            ctx.investigator,
-            ctx.bluesky,
-            ctx.blocklist,
-            posts_budget=s.investigator_posts_per_term,
-            max_rounds=s.investigator_max_rounds,
-        )
-        if result is not None:
-            investigated.append(term)
-    return {"investigated": investigated}
+    done_before = db.reviewed_terms(ctx.conn)
+    todo = [
+        t
+        for t in state["kept"]
+        if t not in done_before and enough_evidence(db.term_stats(ctx.conn, t), s)
+    ]
+    todo = todo[: s.max_reviews_per_day]
+    return {"reviewed": {term: run_review(kit, term, state["day"]) for term in todo}}
+
+
+def enough_evidence(stats: dict, s: Settings) -> bool:
+    """Plain-code gate: is there enough evidence yet to debate this term?"""
+    return stats["days_seen"] >= s.review_min_days and stats["accounts"] >= s.review_min_accounts
 
 
 def build_graph() -> CompiledStateGraph:
@@ -120,10 +130,10 @@ def build_graph() -> CompiledStateGraph:
     g.add_node("collect", collect_node)
     g.add_node("scout", scout_node)
     g.add_node("safety", safety_node)
-    g.add_node("investigate", investigate_node)
+    g.add_node("review", review_node)
     g.add_edge(START, "collect")
     g.add_edge("collect", "scout")
     g.add_edge("scout", "safety")
-    g.add_edge("safety", "investigate")
-    g.add_edge("investigate", END)
+    g.add_edge("safety", "review")
+    g.add_edge("review", END)
     return g.compile()

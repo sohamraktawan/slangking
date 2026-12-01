@@ -44,3 +44,25 @@ class Investigation(BaseModel):
         description="0-1: how sure you are, given how clear and consistent the evidence is.",
     )
     evidence_note: str = Field(description="One sentence: what evidence this is based on.")
+
+
+Reason = Literal[
+    "none",
+    "typo",
+    "brand_or_name",
+    "one_person",
+    "bot_or_spam",
+    "already_mainstream",
+    "not_slang",
+    "no_agreed_meaning",
+]
+
+
+class SkepticVerdict(BaseModel):
+    decision: Literal["pass", "reject", "challenge"]
+    reason: Reason = Field(description='Why it fails; "none" if it passes.')
+    explanation: str = Field(description="One or two sentences, citing the evidence.")
+    objection: str = Field(
+        default="",
+        description="Only for challenge: what exactly the investigator must check or fix.",
+    )

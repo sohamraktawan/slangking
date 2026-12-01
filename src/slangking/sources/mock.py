@@ -28,6 +28,7 @@ class PlantedTerm:
     start: date
     examples: tuple[str, ...]  # "{t}" is replaced by the term
     fizzle_after_days: int | None = None  # set = usage drops after this many days
+    mainstream_after_days: int | None = None  # set = an explainer appears after this many days
 
     def strength(self, day: date) -> float:
         """Chance that one post uses this term on `day`. Grows 25% a day, capped at 15%."""
@@ -38,6 +39,11 @@ class PlantedTerm:
         if self.fizzle_after_days is not None and days > self.fizzle_after_days:
             s *= 0.6 ** (days - self.fizzle_after_days)
         return s
+
+    def mainstream_on(self) -> date | None:
+        if self.mainstream_after_days is None:
+            return None
+        return self.start + timedelta(days=self.mainstream_after_days)
 
     def adopters(self, day: date) -> int:
         """How many different accounts use the term by `day` (spread grows over time)."""
@@ -54,6 +60,7 @@ PLANTED_TERMS = (
             "the {t} in me wants to dump all 400 docs into one call",
             "not me being a {t} at 2am with a 900k token prompt",
         ),
+        mainstream_after_days=22,
     ),
     PlantedTerm(
         term="evalbaiting",
@@ -64,6 +71,7 @@ PLANTED_TERMS = (
             "{t} season again, every chart starts at 80%",
             "stop {t} and show me real user tasks",
         ),
+        mainstream_after_days=20,
     ),
     PlantedTerm(
         term="sloptimize",
@@ -74,6 +82,7 @@ PLANTED_TERMS = (
             "please don't {t} your README, humans read it too",
             "the urge to {t} every tweet for engagement is real",
         ),
+        mainstream_after_days=18,
     ),
     PlantedTerm(
         term="vibe fork",
@@ -160,6 +169,15 @@ DECOY_NOTES = {  # answer key for decoys
 EXPLAIN_REPLIES = ("it means {m}", "{t} = {m}", "basically {m} lol", "for the confused: {m}")
 NOISE_REPLIES = ("lmao", "this is me", "real", "😂😂", "ok this is funny", "ratio")
 
+# Small variations so honest usage isn't word-for-word identical (bots stay identical).
+OPENINGS = ("", "ok ", "honestly ", "lmao ", "not gonna lie ")
+ENDINGS = ("", " lol", " fr", " ngl", " 😭", " tbh", "!!", " 💀", " again")
+
+
+def _vary(rng: random.Random, text: str) -> str:
+    return f"{rng.choice(OPENINGS)}{text}{rng.choice(ENDINGS)}"
+
+
 ADJECTIVES = ("quiet", "lazy", "neural", "sparse", "dense", "tiny", "async", "cosmic", "rapid")
 NOUNS = ("gradient", "tensor", "kernel", "token", "agent", "prompt", "vector", "cache", "pixel")
 
@@ -207,7 +225,7 @@ class MockSource:
             n = round(planted.strength(eff) * 300)  # volume follows the term's growth
             for _ in range(min(n, limit)):
                 author = _handle(f"{term}|{rng.randrange(planted.adopters(eff))}")
-                items.append((author, rng.choice(planted.examples).format(t=term)))
+                items.append((author, _vary(rng, rng.choice(planted.examples).format(t=term))))
         elif term in DECOYS:
             texts, n, who = DECOYS[term]
             for _ in range(min(n, limit)):
@@ -244,7 +262,7 @@ class MockSource:
         for t in PLANTED_TERMS:
             if rng.random() < t.strength(day):
                 author = _handle(f"{t.term}|{rng.randrange(t.adopters(day))}")
-                return author, rng.choice(t.examples).format(t=t.term)
+                return author, _vary(rng, rng.choice(t.examples).format(t=t.term))
         roll = rng.random() if decoys else 1.0
         if roll < 0.03:
             return _random_handle(rng), rng.choice(TYPO_POSTS)

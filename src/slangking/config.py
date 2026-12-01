@@ -48,7 +48,22 @@ class Settings(BaseSettings):
     # --- Investigator (Stage 3) ---
     investigator_posts_per_term: int = Field(default=40, ge=1)  # reading budget per term
     investigator_max_rounds: int = Field(default=5, ge=1)  # max tool-calling rounds per term
-    max_investigations_per_day: int = Field(default=10, ge=0)
+    max_reviews_per_day: int = Field(default=10, ge=0)  # new terms through the debate per day
+    # A term is only debated once it has some evidence: on day 1 every new term has just
+    # 2-3 accounts and looks like "one person's catchphrase".
+    review_min_days: int = Field(default=3, ge=1)
+    review_min_accounts: int = Field(default=5, ge=1)
+
+    # --- Skeptic + debate (Stage 5) ---
+    skeptic_posts_per_term: int = Field(default=20, ge=1)
+    skeptic_max_rounds: int = Field(default=4, ge=1)  # tool rounds per Skeptic run
+    max_debate_rounds: int = Field(default=3, ge=1)  # Investigator <-> Skeptic rounds
+
+    # --- Mainstream check ---
+    mainstream_checker: Literal["mock", "web"] = "mock"  # web = Anthropic web search (paid)
+    mainstream_max_searches: int = Field(default=1, ge=1)  # web searches per lookup ($0.01 each)
+    mainstream_cache_days: int = Field(default=7, ge=0)  # reuse a lookup for this many days
+    mainstream_domains_path: Path = Path("config/mainstream_domains.txt")
 
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")

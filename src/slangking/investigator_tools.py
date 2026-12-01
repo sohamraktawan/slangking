@@ -93,7 +93,7 @@ def make_tools(
                 for p in db.search_posts_text(conn, term, day, SCAN_LIMIT)
                 if is_question(p["text"]) == want_questions and _key(p) not in evidence.seen
             ]
-            return _report(evidence, posts[:limit])
+            return report_posts(evidence, posts[:limit])
 
     @tool
     def search_bluesky(term: str, questions: bool = False) -> str:
@@ -103,7 +103,7 @@ def make_tools(
             limit = min(MAX_PER_CALL, evidence.posts_left)
             posts = bluesky.search_term(term, limit, day, COMMUNITY, questions=questions)
             db.save_posts(conn, posts, day, COMMUNITY, f"term:{term}")
-            return _report(evidence, [_as_dict(p, day) for p in posts])
+            return report_posts(evidence, [post_dict(p, day) for p in posts])
 
     @tool
     def get_replies(post_id: str) -> str:
@@ -118,12 +118,12 @@ def make_tools(
             limit = min(MAX_PER_CALL, evidence.posts_left)
             replies = bluesky.replies(post["id"], post["text"], limit, day, COMMUNITY)
             db.save_posts(conn, replies, day, COMMUNITY, f"replies:{post['id']}")
-            return _report(evidence, [_as_dict(p, day) for p in replies])
+            return report_posts(evidence, [post_dict(p, day) for p in replies])
 
     return [get_history, search_stored_posts, search_bluesky, get_replies]
 
 
-def _report(evidence: Evidence, posts: list[dict]) -> str:
+def report_posts(evidence: Evidence, posts: list[dict]) -> str:
     """Format tool results for the LLM: compact lines plus the remaining budget."""
     new, repeats = evidence.add(posts)
     lines = [f"{len(new)} new posts" + (f" ({repeats} already seen)" if repeats else "") + ":"]
@@ -136,7 +136,7 @@ def _key(post: dict) -> str:
     return f"{post['platform']}:{post['id']}"
 
 
-def _as_dict(p: Post, day: date) -> dict:
+def post_dict(p: Post, day: date) -> dict:
     return {
         "platform": p.platform,
         "id": p.id,

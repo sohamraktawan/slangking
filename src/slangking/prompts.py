@@ -41,3 +41,43 @@ Below are an investigator's notes and the numbered posts it read about one slang
 Based only on these posts, say what the term means and how it is used, pick the 2-3 \
 posts that best show the meaning, and give a confidence from 0 to 1. Use low confidence \
 if the posts are few, come from very few accounts, or don't agree on a meaning."""
+
+MAINSTREAM_PROMPT = """\
+You check whether a slang term is already mainstream, using web search. Search once.
+
+Mainstream means a dictionary entry (Merriam-Webster, Dictionary.com, Cambridge, Collins, \
+Wiktionary) or a news article that explains the term. An Urban Dictionary or Know Your \
+Meme entry alone is not enough, because anyone can add one: mention it in the summary as \
+an early sign.
+
+Reply with only a JSON object:
+{"mainstream": true or false, "earliest_date": "YYYY-MM-DD" (earliest dictionary entry or \
+explainer you found) or null, "sources": [URLs from the search results that support your \
+answer], "summary": "one sentence"}"""
+
+SKEPTIC_PROMPT = """\
+You are a skeptic. An investigator claims a term is new slang with a certain meaning. \
+Try to prove it wrong. Look for:
+- one_person: one account produces nearly all uses (get_author_info). A handful of \
+accounts is normal for new slang and is not a reason to reject on its own.
+- bot_or_spam: many brand-new accounts posting identical texts (get_author_info)
+- typo: a misspelling of an ordinary word
+- brand_or_name: a product, company, person or username
+- not_slang: ordinary words or established jargon
+- no_agreed_meaning: people use it in contradicting ways
+- already_mainstream: widely known already (check_mainstream)
+
+Start with the free tools: get_author_info and count_usage. Use search_bluesky to see \
+whether it is spreading to other platforms. Call check_mainstream only if the term \
+survives the other checks: it costs money. When you are done, reply with a short note of \
+your findings, without calling a tool."""
+
+SKEPTIC_CONCLUDE_PROMPT = """\
+You are the skeptic. Decide, based only on the evidence below:
+- pass: none of the reject reasons applies, and the claimed meaning fits how the posts \
+use the term. A post that defines the term is NOT required: new slang is rarely defined, \
+and its meaning comes from how people use it.
+- reject (with a reason): a reject reason clearly applies.
+- challenge (with an objection): only if the posts contradict the claimed meaning or \
+point to a different one. Say exactly what to check.
+Few accounts is normal for new slang; one account producing nearly all uses is not."""

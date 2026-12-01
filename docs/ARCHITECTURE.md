@@ -1,10 +1,11 @@
 # SlangKing Architecture
 
-How SlangKing is built today (end of Stage 4). For *what* it should do and *why*, see
+How SlangKing is built today (Stage 5, part 1: the Skeptic). For *what* it should do and *why*, see
 [`DESIGN.md`](DESIGN.md). This document explains *how* the code does it.
 
-**Status:** Stages 0–4 are built and run end to end on **mock data**. Real X and Bluesky
-clients, ranking (Skeptic, scoring, lifecycle) and evals are not built yet; see
+**Status:** Stages 0–4 and the Skeptic (Stage 5, part 1) are built and run end to end on
+**mock data**. Real X and Bluesky clients, scoring, the Hunter, the lifecycle and evals are
+not built yet; see
 [What's not built yet](#whats-not-built-yet).
 
 ---
@@ -16,15 +17,15 @@ clients, ranking (Skeptic, scoring, lifecycle) and evals are not built yet; see
                                    │
  ┌──────────────────────── daily: `slangking daily` (one LangGraph graph) ─────────────────────────┐
  │                                                                                                  │
- │   collect ──────────► scout ──────────► safety ──────────► investigate ──────────► END           │
- │   plain code          1 LLM step        word list +        agent (its own          │
- │   reads ~1000 posts   finds candidate   1 LLM check        LangGraph loop) per     │
- │   within budgets      terms             per day            new term                │
+ │   collect ──────────► scout ──────────► safety ──────────► review ───────────────► END           │
+ │   plain code          1 LLM step        word list +        debate per new term:    │
+ │   reads ~1000 posts   finds candidate   1 LLM check        Investigator ⇄ Skeptic  │
+ │   within budgets      terms             per day            (two agents, ≤3 rounds) │
  │      │                  │                  │                  │                    │
  └──────┼──────────────────┼──────────────────┼──────────────────┼────────────────────┘
         ▼                  ▼                  ▼                  ▼
-     posts              terms            safety_checks       investigations
-     api_usage          term_posts       (never public)      term_posts (examples)
+     posts              terms            safety_checks       investigations, reviews
+     api_usage          term_posts       (never public)      mainstream_checks, term_posts
         └──────────────────────────── SQLite ─────────────────────────────┘
                                          │  read-only
                                          ▼
@@ -40,10 +41,10 @@ only **reads** the database.
 
 | Principle | What it means in the code |
 |---|---|
-| **Not everything is an agent** | Collector and safety word list are plain code; the Scout is a single LLM call; only the Investigator is an agent (it chooses tools and decides when to stop). |
+| **Not everything is an agent** | Collector and safety word list are plain code; the Scout is a single LLM call; only the Investigator and the Skeptic are agents (they choose tools and decide when to stop). |
 | **Model-agnostic** | Only `llm.py` knows about providers. Everything else calls `get_chat_model()`. Switching Claude / OpenAI / local is one setting. |
 | **Cost first** | Haiku by default, every LLM call logged with tokens, every post read logged with cost, hard caps at several levels ([section 8](#8-cost-controls)). |
-| **Never trust the LLM where code can check** | Scout terms must appear in the posts they cite; example posts are chosen by number from posts actually read; safety fails closed. |
+| **Never trust the LLM where code can check** | Scout terms must appear in the posts they cite; example posts are chosen by number from posts actually read; mainstream sources must be real search results; safety fails closed; an unreadable Skeptic verdict never passes a term. |
 | **Safety before anything public** | Unsafe terms never enter the `terms` table; example posts must pass the word list; the API is read-only and exposes no handles. |
 | **Mock first** | A deterministic fake X/Bluesky with planted slang and decoys, so the whole pipeline can be built and measured without paying for X. |
 | **Small, explainable code** | No frameworks beyond LangGraph/LangChain/FastAPI; the agent loop is built by hand, not with a prebuilt helper. |
@@ -67,8 +68,13 @@ src/slangking/
 ├── prompts.py             system prompts
 ├── scout.py               Stage 2: candidate terms (one LLM step)
 ├── safety.py              Stage 2: word list + LLM safety check
-├── investigator_tools.py  Stage 3: the agent's tools + evidence/budget tracker
-├── investigator.py        Stage 3: the agent (hand-built LangGraph loop)
+├── agent_loop.py          Stage 3/5: the hand-built LangGraph agent loop both agents use
+├── investigator_tools.py  Stage 3: the Investigator's tools + evidence/budget tracker
+├── investigator.py        Stage 3: the Investigator agent
+├── skeptic_tools.py       Stage 5: the Skeptic's tools (author stats, usage, Bluesky, mainstream)
+├── skeptic.py             Stage 5: the Skeptic agent
+├── review.py              Stage 5: the Investigator ⇄ Skeptic debate (a graph of two agents)
+├── mainstream.py          Stage 5: mainstream checkers (mock + Anthropic web search)
 ├── graph.py               the daily LangGraph graph that connects the stages
 ├── api.py                 Stage 4: FastAPI, read-only JSON API
 ├── web/index.html         Stage 4: the web page (plain HTML + JS)
@@ -118,11 +124,11 @@ platform (the guard), and the stricter one wins.
 A LangGraph `StateGraph` with four nodes in a fixed order:
 
 ```
-START → collect → scout → safety → investigate → END
+START → collect → scout → safety → review → END
 ```
 
 - **State (`DailyState`)**: a dict passed from node to node. Each node returns only the keys
-  it changes (`collected`, `candidates`, `kept`, `blocked`, `investigated`); LangGraph merges
+  it changes (`collected`, `candidates`, `kept`, `blocked`, `reviewed`); LangGraph merges
   them in.
 - **Runtime context (`Context`)**: things every node needs but that aren't data of this run:
   DB connection, settings, LLMs, sources, word list. Passed once with
@@ -148,16 +154,22 @@ START → collect → scout → safety → investigate → END
 Every verdict goes to `safety_checks` (training data for a future fine-tuned safety model).
 Only safe terms are saved to `terms`; example posts matching the word list are never linked.
 
-### investigate: runs the Investigator for each new term
-Terms in `kept` without an investigation yet, up to `MAX_INVESTIGATIONS_PER_DAY`. Re-checking
-known terms over time is the Hunter's job (Stage 5).
+### review: runs the debate for each term with enough evidence
+Terms in `kept` that haven't been reviewed yet **and pass the evidence gate** (plain code):
+seen on at least `REVIEW_MIN_DAYS` (3) days by at least `REVIEW_MIN_ACCOUNTS` (5) accounts,
+up to `MAX_REVIEWS_PER_DAY`. Without the gate the Skeptic judged every term on day 1, when
+real rising slang always has only 2–3 accounts, and rejected all planted terms as "one
+person's catchphrase" (a rejection is final). Terms below the gate show as "waiting for
+evidence". See
+[section 6](#6-the-agents-investigator--skeptic). Re-checking known terms over time will be
+the Hunter's job (later in Stage 5).
 
 ---
 
-## 6. The Investigator agent (`investigator.py`, `investigator_tools.py`)
+## 6. The agents: Investigator ⇄ Skeptic
 
-The only real agent so far: the LLM chooses which evidence to gather and when to stop;
-code enforces the limits. Its own small LangGraph graph, built fresh per term:
+Two agents, one loop. Both run the same small hand-built LangGraph graph
+(`agent_loop.py`); they differ only in prompt, tools and conclude step:
 
 ```
 START → agent ──should_continue?──yes──► tools (ToolNode) ──┐
@@ -169,13 +181,15 @@ START → agent ──should_continue?──yes──► tools (ToolNode) ──
 
 | Part | What it does |
 |---|---|
-| **State** | `term`, `messages` (with the `add_messages` reducer: nodes *append* messages), `rounds`, then `investigation` and `example_keys` from conclude |
+| **State** | `term`, `messages` (with the `add_messages` reducer: nodes *append* messages), `rounds`, `result` (from conclude) |
 | **agent** | The LLM with tools bound (`llm.bind_tools(tools)`). Replies with tool calls, or a note when done. Default effort (real decisions). |
-| **should_continue** | Plain code: loop only if the LLM asked for tools **and** post budget **and** rounds remain. |
-| **tools** | LangGraph's `ToolNode` runs the requested tools (in parallel threads) and appends results. |
-| **conclude** | One structured call (`Investigation`: meaning, usage, example numbers, confidence 0–1, evidence note) over the numbered list of posts actually read. No posts read → no conclusion (the LLM is not allowed to guess). |
+| **should_continue** | Plain code: loop only if the LLM asked for tools **and** post budget **and** rounds remain. The LLM chooses *what* to look at; code enforces the *limits*. |
+| **tools** | LangGraph's `ToolNode` runs the requested tools (in parallel threads) and appends results. Tools share a **lock**: one SQLite connection must not be used by two threads at once (this crashed in a real run; there is a regression test). |
+| **conclude** | One structured call at low effort; agent-specific (below). |
 
-**Tools**, sharing one `Evidence` tracker (post budget left + every post seen):
+Every tool result shows the remaining post budget, so the agents can pace themselves.
+
+### Investigator (`investigator.py`, `investigator_tools.py`): what does the term mean?
 
 | Tool | Source | Costs budget |
 |---|---|---|
@@ -184,13 +198,71 @@ START → agent ──should_continue?──yes──► tools (ToolNode) ──
 | `search_bluesky(term, questions)` | Bluesky via `BudgetGuard` (posts saved to DB) | yes |
 | `get_replies(post_id)` | Bluesky via `BudgetGuard`; X replies refused (no X budget for the Investigator yet) | yes |
 
-Each tool result ends with "budget left: N posts", so the agent can pace itself.
-Tools hold a shared **lock**: `ToolNode` runs parallel tool calls in threads, and one
-SQLite connection must not be used by two threads at once (this crashed in the first real
-run; there is a regression test).
+Conclude → `Investigation`: meaning, usage, example numbers, confidence 0–1, evidence note,
+over the numbered list of posts actually read. No posts read → no conclusion (the LLM is
+not allowed to guess). In a debate it can be re-run with the Skeptic's objection and its
+own previous answer in its first message.
 
-`slangking investigate "<term>"` streams the graph (`stream_mode="updates"`) and prints every
-step: which tool, which arguments, what came back.
+### Skeptic (`skeptic.py`, `skeptic_tools.py`): try to prove it wrong
+
+Different tools from the Investigator's, on purpose, so it brings independent evidence.
+Stats are plain code and return numbers only, never author handles.
+
+| Tool | Checks for | Source | Cost |
+|---|---|---|---|
+| `get_author_info(term)` | one person, bots, spam: accounts, top account's share, share of accounts < 30 days old, share of identical texts | DB | free |
+| `count_usage(term)` | growth: uses per day for 14 days next to the day's sample size | DB | free |
+| `search_bluesky(term)` | spreading to other platforms? | Bluesky via `BudgetGuard` | post budget |
+| `check_mainstream(term)` | already mainstream? | `MainstreamChecker` (below) | web: paid; max once per term per review |
+
+Conclude → `SkepticVerdict`: `pass`; `reject` with a reason (`typo`, `brand_or_name`,
+`one_person`, `bot_or_spam`, `already_mainstream`, `not_slang`, `no_agreed_meaning`); or
+`challenge` with an objection about the meaning. Code makes verdicts consistent (a
+rejection always has a reason, a challenge always says what to check).
+
+### The debate (`review.py`): a graph whose nodes are whole agents
+
+```
+START → investigate → skeptic → route?
+            ▲                     ├─ pass ──────────────► END (passed)
+            │                     ├─ reject ────────────► END (rejected)
+            └── challenge, round < 3 (objection) ◄──────┘
+                                  └─ challenge at round 3 ► END (unresolved)
+```
+
+"Each agent is a subgraph; one main graph connects them": the daily graph's `review` node
+runs this graph, whose nodes each run an agent's own graph. The route is plain code. Every
+verdict is saved in `reviews` (one row per round), so the whole debate is shown on the page
+and kept for evals. An unreadable verdict counts as a challenge, so it can never pass a term.
+
+`slangking review "<term>"` and `slangking investigate "<term>"` stream every step: which
+tool, which arguments, what came back.
+
+### Mainstream check (`mainstream.py`)
+
+`MainstreamChecker.lookup(term, day) -> (MainstreamResult, searches)`, chosen by
+`MAINSTREAM_CHECKER`:
+- **mock** (default): rizz and established acronyms are mainstream; planted terms become
+  mainstream on a set date (later: lead time in mock mode).
+- **web**: one Claude call with Anthropic's server-side web search (`web_search_20250305`),
+  restricted to credible domains in `config/mainstream_domains.txt`. Mainstream = a
+  dictionary entry or a news explainer; Urban Dictionary / Know Your Meme alone are only
+  early signs. Only Anthropic-specific code on the Skeptic's path; the Skeptic agent itself
+  stays model-agnostic.
+
+Why these choices (measured on 2026-12-01):
+- The basic tool version cited real search results; the dynamic-filtering version
+  (`web_search_20260209`) answered once with a URL it said came "from memory".
+- Some news sites block Anthropic's crawler (BBC, The Guardian, NYT, The Verge, Wired, …);
+  the API rejects any `allowed_domains` list containing one.
+- **Code checks the sources:** only URLs that really came back in the search results are
+  kept; "mainstream" with no real source is downgraded to "not shown to be mainstream".
+- Real lookups: rizz → mainstream (Merriam-Webster, Cambridge, NPR, …, earliest explainer
+  2023-12-04); context goblin → not mainstream; LGTM → mainstream (Dictionary.com,
+  Wiktionary). About 14–17K input tokens + 1 search each, roughly $0.012 per lookup.
+
+Lookups are cached in `mainstream_checks` for `MAINSTREAM_CACHE_DAYS`, and the Skeptic is
+told to call the check only after the free checks pass.
 
 ---
 
@@ -204,7 +276,9 @@ step: which tool, which arguments, what came back.
 | `safety_checks` | safety | every verdict (safe or not), by word list or model | **no** |
 | `terms` | safety node | candidate terms that passed safety: first/last seen, scout reason | yes |
 | `term_posts` | safety, investigator | links term → example posts (word-list clean only) | yes (text only) |
-| `investigations` | investigator | meaning, usage, confidence, evidence note, example post keys | yes |
+| `investigations` | investigator | meaning, usage, confidence, evidence note, example post keys (one row per debate round) | yes |
+| `reviews` | debate | one row per Skeptic verdict: round, decision, reason, explanation, objection, outcome | yes (outcome, reasons) |
+| `mainstream_checks` | mainstream checker | lookup cache: mainstream, earliest date, source URLs, summary, paid searches | no |
 
 - Plain SQL with `?` placeholders and portable features (`ON CONFLICT`, `LOWER() LIKE`),
   so moving to Postgres is mostly a driver swap.
@@ -220,17 +294,20 @@ Layers, from outside in:
 
 | Layer | Setting / mechanism |
 |---|---|
-| X spend | `X_DAILY_POST_CAP` hard cap in `BudgetGuard`; per-community `daily_post_budget`; `X_COST_PER_POST` for spend estimates; the Investigator reads **no X** for now |
+| X spend | `X_DAILY_POST_CAP` hard cap in `BudgetGuard`; per-community `daily_post_budget`; `X_COST_PER_POST` for spend estimates; the agents read **no X** for now |
+| Web search | the most expensive item ($10 per 1,000 searches + ~15K tokens): `MAINSTREAM_MAX_SEARCHES=1`, 7-day cache, called only after the free checks, max once per term per review; `mock` checker by default |
 | Re-runs | budgets computed from the usage log, so a second run on the same day reads 0 posts |
 | Model | `claude-haiku-5-5` by default (`gpt-4.1-mini` for OpenAI) |
 | Thinking tokens | Scout, safety and conclude run at `effort: low`; the agent at default |
 | Output format | `json_schema` structured output (about half the tokens of `function_calling` in our test) |
 | Scout input | identical texts sent once; short `[n]` numbers instead of ids |
-| Agent | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `MAX_INVESTIGATIONS_PER_DAY`, only new terms |
+| Evidence gate | no debate (and no LLM cost) until `REVIEW_MIN_DAYS` / `REVIEW_MIN_ACCOUNTS` are met |
+| Agents | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `SKEPTIC_POSTS_PER_TERM`, `SKEPTIC_MAX_ROUNDS`, `MAX_DEBATE_ROUNDS`, `MAX_REVIEWS_PER_DAY`, only new terms |
 | Visibility | every LLM call's tokens in `llm_calls`; every read in `api_usage`; `slangking usage` |
 
-Measured on mock data (10 days, Haiku 5.5): about **$0.016 total** for scout + safety +
-investigations.
+Measured on mock data (Haiku 5.5): scout + safety + investigations for 10 days cost about
+**$0.016**; a full Investigator ⇄ Skeptic debate costs about **$0.003–0.008 per term**
+(1–2 rounds); one web mainstream lookup about **$0.012**.
 
 ---
 
@@ -240,6 +317,7 @@ investigations.
 - **Example posts:** must pass the word list before being linked or saved as examples.
 - **API:** read-only connection (`mode=ro`); response models list exactly which fields go
   out; no author handles (counts only); blocked terms are unreachable (404).
+- **Agents:** the Skeptic's author stats are numbers only; handles never reach its prompt.
 - **Web page:** all text inserted with `textContent`, never `innerHTML`, so post text can
   never run as code (XSS).
 - **Secrets:** API keys only in `.env` (gitignored); `.env.example` documents every setting.
@@ -278,11 +356,15 @@ stable and any day can be replayed with `--date`.
 
 ## 12. Testing
 
-66 tests, no network, under 2 seconds (`uv run pytest`).
+82 tests, no network, under 2 seconds (`uv run pytest`).
 
 - **Fakes instead of LLMs** (`tests/fakes.py`): `FakeLLM` returns canned structured output;
   `ScriptedAgentLLM` returns scripted tool calls, so the agent loop is tested step by step
   (budget stop, max rounds, parallel calls, no evidence → no conclusion).
+- **Debate routing** with scripted verdicts: pass ends, reject ends, a challenge sends the
+  objection back to the Investigator, 3 challenges = unresolved, an unreadable verdict never
+  passes.
+- **Mainstream checker:** only real search-result URLs count as sources; cache expiry.
 - **End-to-end graph test** on mock data with fakes in the runtime context.
 - **API tests** with FastAPI's `TestClient` on a temporary DB: no blocked terms, no handles,
   read-only connection.
@@ -298,9 +380,10 @@ CI (`.github/workflows/ci.yml`): `uv sync --locked`, ruff check + format check, 
 | Group | Settings |
 |---|---|
 | LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
+| Skeptic + mainstream | `SKEPTIC_POSTS_PER_TERM`, `SKEPTIC_MAX_ROUNDS`, `MAX_DEBATE_ROUNDS`, `MAINSTREAM_CHECKER`, `MAINSTREAM_MAX_SEARCHES`, `MAINSTREAM_CACHE_DAYS`, `MAINSTREAM_DOMAINS_PATH` |
 | Sources | `USE_MOCK_SOURCES`, `COMMUNITIES_PATH`, `X_DAILY_POST_CAP`, `X_COST_PER_POST`, `BLUESKY_DAILY_POST_CAP` |
 | Scout + safety | `SCOUT_BATCH_SIZE`, `MAX_CANDIDATES_PER_DAY`, `BLOCKLIST_PATH` |
-| Investigator | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `MAX_INVESTIGATIONS_PER_DAY` |
+| Investigator | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `MAX_REVIEWS_PER_DAY`, `REVIEW_MIN_DAYS`, `REVIEW_MIN_ACCOUNTS` |
 | Storage | `DB_PATH` |
 | Tracing | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` |
 
@@ -316,7 +399,9 @@ Communities (accounts, queries, per-community budgets) live in `config/communiti
 | `slangking collect [--date]` / `usage [--date]` | collection only / posts read and cost |
 | `slangking candidates [--date]` | candidate list in the terminal |
 | `slangking investigate "<term>"` | one Investigator run with a step-by-step trace |
-| `slangking investigations [--date]` | meanings and confidence (with the mock answer key) |
+| `slangking review "<term>"` | the Investigator ⇄ Skeptic debate with a step-by-step trace |
+| `slangking mainstream "<term>" [--web] [--fresh]` | one mainstream lookup, with sources and tokens |
+| `slangking investigations [--date]` | meanings, confidence and the Skeptic's verdict (with the mock answer key) |
 | `slangking scout-eval [--date] [--batch-size]` | mock only: planted terms found by the Scout |
 | `slangking serve [--port]` | web page + JSON API (docs at `/docs`) |
 | `slangking ping` / `init-db` | check the LLM / create the database |
@@ -328,7 +413,7 @@ Communities (accounts, queries, per-community budgets) live in `config/communiti
 | Stage | Missing |
 |---|---|
 | 1 | real X and Bluesky clients (implement `Source`), daily scheduling (cron) |
-| 5 | Skeptic agent (rejects decoys), scoring (growth, spread, consistency, novelty), watchlist, Hunter, lifecycle (Candidate → Watchlist → Rising → Established / Discarded) |
+| 5 (rest) | scoring (growth, spread, consistency, novelty), watchlist, Hunter, lifecycle (Candidate → Watchlist → Rising → Established / Discarded), lead time |
 | 6 | evals: model comparison, with vs without Skeptic, cost per term, lead time; confidence calibration |
 | 7 | Curator agent for the account list |
 | 8 | MCP server, more communities |

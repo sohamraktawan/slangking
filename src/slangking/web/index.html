@@ -53,15 +53,27 @@
   .chart > div { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; }
   .chart-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
   .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+  .verdict { font-size: 12px; padding: 1px 8px; border-radius: 99px; margin-left: 8px;
+             font-weight: 500; vertical-align: middle; }
+  .v-passed { background: #dcfce7; color: #166534; }
+  .v-rejected { background: #fee2e2; color: #991b1b; }
+  .v-unresolved, .v-none { background: var(--line); color: var(--muted); }
+  .rejected { opacity: .7; }
+  .toggle { background: none; border: none; color: var(--accent); font: inherit;
+            cursor: pointer; padding: 8px 0; }
+  .round { font-size: 14px; margin: 6px 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>SlangKing <span id="mode" class="badge" hidden>mock data</span></h1>
-  <p class="subtitle">Candidate slang terms with what they seem to mean. Not ranked yet:
-     the Skeptic and scoring come next, so some of these will turn out to be noise.</p>
+  <p class="subtitle">Candidate slang terms with what they seem to mean. Each one is
+     challenged by a Skeptic agent; rejected terms are hidden. Not ranked yet: scoring
+     comes next.</p>
   <input id="search" type="search" placeholder="Search terms or meanings…">
   <div id="list"></div>
+  <button id="toggle" class="toggle" hidden></button>
+  <div id="rejected"></div>
 </main>
 
 <script>
@@ -86,10 +98,26 @@ function confidenceView(confidence) {
   return wrap;
 }
 
+const REASONS = {
+  typo: "a typo", brand_or_name: "a brand or name", one_person: "one person's catchphrase",
+  bot_or_spam: "a bot or spam campaign", already_mainstream: "already mainstream",
+  not_slang: "not slang", no_agreed_meaning: "no agreed meaning",
+};
+
+function verdictBadge(t) {
+  const labels = { passed: "✓ passed Skeptic", unresolved: "? unresolved" };
+  const text = t.verdict === "rejected"
+    ? `✗ ${REASONS[t.verdict_reason] || "rejected"}`
+    : labels[t.verdict] || "waiting for evidence";
+  return el("span", `verdict v-${t.verdict || "none"}`, text);
+}
+
 function card(t) {
-  const node = el("div", "card");
+  const node = el("div", t.verdict === "rejected" ? "card rejected" : "card");
   const head = el("div", "row");
-  head.append(el("span", "term", t.term), confidenceView(t.confidence));
+  const name = el("span", "term", t.term);
+  name.append(verdictBadge(t));
+  head.append(name, confidenceView(t.confidence));
   node.append(head);
   if (t.meaning) node.append(el("p", "meaning", t.meaning));
   node.append(el("div", "meta",
@@ -109,6 +137,15 @@ async function toggleDetail(node, term) {
   const box = el("div", "detail");
   if (d.usage) box.append(el("h3", null, "How it's used"), el("p", null, d.usage));
   if (d.evidence_note) box.append(el("h3", null, "Evidence"), el("p", "meta", d.evidence_note));
+  if (d.debate.length) {
+    box.append(el("h3", null, "Skeptic's review"));
+    for (const r of d.debate) {
+      const said = { pass: "passed", reject: "rejected", challenge: "challenged" }[r.decision];
+      let text = `Round ${r.round}: ${said}. ${r.explanation}`;
+      if (r.decision === "challenge") text += ` Asked to check: ${r.objection}`;
+      box.append(el("p", "round", text));
+    }
+  }
   if (d.examples.length) {
     box.append(el("h3", null, "Example posts"));
     for (const text of d.examples) box.append(el("p", "example", text));
@@ -132,14 +169,23 @@ async function toggleDetail(node, term) {
 }
 
 let terms = [];
+let showRejected = false;
 
 function render() {
   const q = document.getElementById("search").value.trim().toLowerCase();
-  const shown = terms.filter((t) =>
+  const matches = terms.filter((t) =>
     t.term.includes(q) || (t.meaning || "").toLowerCase().includes(q));
+  const kept = matches.filter((t) => t.verdict !== "rejected");
+  const rejected = matches.filter((t) => t.verdict === "rejected");
+
   const list = document.getElementById("list");
-  list.replaceChildren(...shown.map(card));
-  if (!shown.length) list.append(el("p", "empty", terms.length ? "No matches." : "No candidates yet."));
+  list.replaceChildren(...kept.map(card));
+  if (!kept.length) list.append(el("p", "empty", terms.length ? "No matches." : "No candidates yet."));
+
+  const toggle = document.getElementById("toggle");
+  toggle.hidden = !rejected.length;
+  toggle.textContent = `${showRejected ? "Hide" : "Show"} rejected (${rejected.length})`;
+  document.getElementById("rejected").replaceChildren(...(showRejected ? rejected.map(card) : []));
 }
 
 async function main() {
@@ -148,6 +194,10 @@ async function main() {
   terms = await (await fetch("/api/terms")).json();
   render();
   document.getElementById("search").addEventListener("input", render);
+  document.getElementById("toggle").addEventListener("click", () => {
+    showRejected = !showRejected;
+    render();
+  });
 }
 
 main();

@@ -13,7 +13,7 @@ How the code is built: `docs/ARCHITECTURE.md`. Keep it up to date when a stage c
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 5: Skeptic, scoring, watchlist, Hunter, lifecycle. Stage 4 (FastAPI + web page) is done; Stage 3 (Investigator) is done on mock data; the Investigator reads no X yet (stored posts + Bluesky only). Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); check whether Investigator confidence scores are well calibrated (Stage 6 evals; mock usage posts are too repetitive to judge). (Update this line as stages are completed.)
+Stage 5, part 2: scoring, watchlist, Hunter, lifecycle (lead time). Stage 5 part 1 (Skeptic + Investigator <-> Skeptic debate, evidence gate, mainstream checker mock + web) is done on mock data; Stage 4 (web page) is done. Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); confidence calibration (Stage 6 evals); name variants by inflection ('sloptimize' / 'sloptimized') are not merged yet (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+
@@ -26,7 +26,7 @@ Stage 5: Skeptic, scoring, watchlist, Hunter, lifecycle. Stage 4 (FastAPI + web 
 - pytest for tests
 
 ## Key rules
-- Not everything is an agent. Collector and scoring are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Skeptic) are LangGraph agents.
+- Not everything is an agent. Collector and scoring are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Skeptic) are LangGraph agents; both run the shared loop in `agent_loop.py`.
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
 - Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.
 - Agents get a per-term post budget and must decide when they have enough evidence.

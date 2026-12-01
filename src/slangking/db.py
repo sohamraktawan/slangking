@@ -97,6 +97,35 @@ CREATE TABLE IF NOT EXISTS investigations (
     model          TEXT    NOT NULL,
     created_at     TEXT    NOT NULL
 );
+
+-- One row per Skeptic verdict, so the whole Investigator <-> Skeptic debate is kept.
+CREATE TABLE IF NOT EXISTS reviews (
+    id           INTEGER PRIMARY KEY,
+    term         TEXT    NOT NULL REFERENCES terms (term),
+    day          TEXT    NOT NULL,
+    round        INTEGER NOT NULL,
+    decision     TEXT    NOT NULL,  -- pass | reject | challenge
+    reason       TEXT    NOT NULL,  -- none | typo | one_person | bot_or_spam | ...
+    explanation  TEXT    NOT NULL,
+    objection    TEXT    NOT NULL,
+    outcome      TEXT    NOT NULL,  -- passed | rejected | challenged | unresolved
+    model        TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL
+);
+
+-- Mainstream lookups (cache + evidence). Never public.
+CREATE TABLE IF NOT EXISTS mainstream_checks (
+    id             INTEGER PRIMARY KEY,
+    term           TEXT    NOT NULL,
+    day            TEXT    NOT NULL,
+    mainstream     INTEGER NOT NULL,  -- 0 or 1
+    earliest_date  TEXT,
+    sources        TEXT    NOT NULL,  -- JSON list of URLs
+    summary        TEXT    NOT NULL,
+    searches       INTEGER NOT NULL,  -- paid web searches used
+    checked_by     TEXT    NOT NULL,
+    created_at     TEXT    NOT NULL
+);
 """
 
 
@@ -404,6 +433,91 @@ def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
     return out
 
 
+def save_review(conn: sqlite3.Connection, **row) -> None:
+    conn.execute(
+        "INSERT INTO reviews (term, day, round, decision, reason, explanation, objection,"
+        " outcome, model, created_at) VALUES (:term, :day, :round, :decision, :reason,"
+        " :explanation, :objection, :outcome, :model, :created_at)",
+        {**row, "day": row["day"].isoformat()},
+    )
+    conn.commit()
+
+
+def latest_verdicts(conn: sqlite3.Connection) -> dict[str, dict]:
+    """term -> its most recent Skeptic verdict."""
+    rows = conn.execute(
+        "SELECT * FROM reviews r WHERE id = (SELECT MAX(id) FROM reviews WHERE term = r.term)"
+    ).fetchall()
+    return {r["term"]: dict(r) for r in rows}
+
+
+def reviewed_terms(conn: sqlite3.Connection) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT DISTINCT term FROM reviews")}
+
+
+def debate_for(conn: sqlite3.Connection, term: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT round, decision, reason, explanation, objection, outcome, day FROM reviews"
+        " WHERE term = ? ORDER BY id",
+        (term,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recent_mainstream_check(
+    conn: sqlite3.Connection, term: str, day: date, max_age_days: int
+) -> dict | None:
+    """The latest lookup for `term` made at most `max_age_days` before `day`, if any."""
+    row = conn.execute(
+        "SELECT * FROM mainstream_checks WHERE term = ? AND day <= ? ORDER BY id DESC LIMIT 1",
+        (term, day.isoformat()),
+    ).fetchone()
+    if row is None or (day - date.fromisoformat(row["day"])).days > max_age_days:
+        return None
+    item = dict(row)
+    item["sources"] = json.loads(item["sources"])
+    return item
+
+
+def save_mainstream_check(conn: sqlite3.Connection, **row) -> None:
+    conn.execute(
+        "INSERT INTO mainstream_checks (term, day, mainstream, earliest_date, sources, summary,"
+        " searches, checked_by, created_at) VALUES (:term, :day, :mainstream, :earliest_date,"
+        " :sources, :summary, :searches, :checked_by, :created_at)",
+        {
+            **row,
+            "day": row["day"].isoformat(),
+            "mainstream": int(row["mainstream"]),
+            "sources": json.dumps(row["sources"]),
+        },
+    )
+    conn.commit()
+
+
+def term_author_stats(conn: sqlite3.Connection, term: str, until: date) -> list[dict]:
+    """Every stored post containing `term` up to `until`, with author account age.
+
+    For the Skeptic's plain-code stats; handles stay inside the database layer's callers
+    and are never returned to the LLM or the API.
+    """
+    rows = conn.execute(
+        "SELECT author_handle, author_created_at, created_at, text, collected_on FROM posts"
+        " WHERE LOWER(text) LIKE ? ESCAPE '\\' AND collected_on <= ?",
+        ("%" + _escape_like(term.lower()) + "%", until.isoformat()),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def posts_per_day(conn: sqlite3.Connection, since: date, until: date) -> dict[str, int]:
+    """How many posts we collected per day (the size of our daily sample)."""
+    rows = conn.execute(
+        "SELECT collected_on, COUNT(*) FROM posts WHERE collected_on BETWEEN ? AND ?"
+        " AND community != 'investigator' GROUP BY collected_on",
+        (since.isoformat(), until.isoformat()),
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 # --- Read-only queries for the web API. Only safe data: terms that passed the safety
 # --- filter, their investigations, and example posts that passed the word list.
 # --- Never author handles (we return counts, not who).
@@ -422,9 +536,11 @@ def term_summaries(conn: sqlite3.Connection) -> list[dict]:
     """Every candidate term with its stats and latest investigation (if any)."""
     rows = conn.execute(_TERM_STATS + " GROUP BY t.term").fetchall()
     latest = _latest_investigations(conn)
+    verdicts = latest_verdicts(conn)
     out = []
     for r in rows:
         item = _with_investigation(conn, dict(r), latest.get(r["term"]))
+        _add_verdict(item, verdicts.get(r["term"]))
         item["example"] = item.pop("examples")[0] if item["examples"] else None
         out.append(item)
     out.sort(key=lambda t: (t["last_seen"], t["accounts"]), reverse=True)
@@ -436,6 +552,8 @@ def term_detail(conn: sqlite3.Connection, term: str, max_examples: int = 5) -> d
     if row is None:
         return None
     item = _with_investigation(conn, dict(row), _latest_investigations(conn).get(term))
+    _add_verdict(item, latest_verdicts(conn).get(term))
+    item["debate"] = debate_for(conn, term)
     # Top up the investigation's examples with other linked posts, all distinct texts.
     more = conn.execute(
         "SELECT DISTINCT p.text FROM term_posts tp"
@@ -458,6 +576,19 @@ def term_detail(conn: sqlite3.Connection, term: str, max_examples: int = 5) -> d
         )
     ]
     return item
+
+
+def term_stats(conn: sqlite3.Connection, term: str) -> dict:
+    """Days seen and distinct accounts among the term's linked posts."""
+    row = conn.execute(_TERM_STATS + " WHERE t.term = ? GROUP BY t.term", (term,)).fetchone()
+    return dict(row) if row else {"days_seen": 0, "accounts": 0}
+
+
+def _add_verdict(item: dict, verdict: dict | None) -> None:
+    """The debate's final outcome: passed, rejected, unresolved (None = not reviewed yet)."""
+    item["verdict"] = verdict["outcome"] if verdict else None
+    item["verdict_reason"] = verdict["reason"] if verdict else None
+    item["verdict_explanation"] = verdict["explanation"] if verdict else None
 
 
 def _latest_investigations(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
