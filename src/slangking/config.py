@@ -45,39 +45,24 @@ class Settings(BaseSettings):
     safety_llm_provider: Provider | None = None
     safety_llm_model: str | None = None
 
-    # --- Investigator (Stage 3) ---
-    investigator_posts_per_term: int = Field(default=40, ge=1)  # reading budget per term
-    investigator_max_rounds: int = Field(default=5, ge=1)  # max tool-calling rounds per term
-    max_reviews_per_day: int = Field(default=10, ge=0)  # new terms through the debate per day
-    # A term is only debated once it has some evidence: on day 1 every new term has just
-    # 2-3 accounts and looks like "one person's catchphrase".
-    review_min_days: int = Field(default=3, ge=1)
-    review_min_accounts: int = Field(default=5, ge=1)
+    # --- Investigator: is it rising slang? ---
+    # Budgets only (cost caps). There are no decision thresholds: code measures, the agent
+    # decides.
+    max_investigations_per_day: int = Field(default=10, ge=0)  # bounds daily LLM cost
+    investigator_posts_per_term: int = Field(default=60, ge=1)  # posts it may sample
+    investigator_max_rounds: int = Field(default=4, ge=1)  # LLM turns per term
+    history_max_days: int = Field(default=14, ge=1)  # how far back its tools may look
 
-    # --- Verifier (Stage 5) ---
-    verifier_mode: Literal["agent", "fixed", "none"] = "agent"  # evaluation switch
-    verifier_lookups: Literal["mock", "live"] = "mock"  # web / Wikipedia / arXiv: fake or real
-    verifier_max_tool_calls: int = Field(default=6, ge=0)  # per term
-    verifier_fresh_posts: int = Field(default=20, ge=1)  # per term
-    verifier_max_cost_usd: float = Field(default=0.03, ge=0)  # per term (LLM + searches)
-    verifier_max_rounds: int = Field(default=4, ge=1)  # LLM turns in the agent loop
-    reinvestigate_max: int = Field(default=1, ge=0)  # targeted re-checks per term
-    # Mandatory check: share of usage posts from the top 3 accounts. Above this is fatal.
-    concentration_max_top3: float = Field(default=0.60, gt=0, le=1)
-    # Tool thresholds
-    web_pages_fatal: int = Field(default=3, ge=1)  # explainer pages for this meaning
-    arxiv_weak: int = Field(default=3, ge=1)  # papers mentioning the term
-    arxiv_fatal: int = Field(default=20, ge=1)
-    fresh_min_posts: int = Field(default=5, ge=1)
-    meaning_fit_min: float = Field(default=0.5, ge=0, le=1)
-    meaning_consistency_min: float = Field(default=0.7, ge=0, le=1)  # share using the top sense
-    lookup_cache_days: int = Field(default=7, ge=0)
+    # --- Decoder: what does it mean? ---
+    max_decodes_per_day: int = Field(default=10, ge=0)
+    decoder_posts_per_term: int = Field(default=40, ge=1)
+    decoder_max_rounds: int = Field(default=5, ge=1)
+
+    # --- Lookups (web search, Wikipedia/Wikidata, arXiv) ---
+    lookups: Literal["mock", "live"] = "mock"  # live web search is paid (~$0.01 each)
+    lookup_cache_days: int = Field(default=7, ge=-1)  # -1 = no cache
     web_max_searches: int = Field(default=1, ge=1)  # web searches per lookup
     web_domains_path: Path = Path("config/web_domains.txt")
-    # Prices, for the per-term cost budget (Claude Haiku 5.5 and web search, 2026-12-01)
-    llm_input_usd_per_mtok: float = 0.10
-    llm_output_usd_per_mtok: float = 0.50
-    web_search_usd: float = 0.01
 
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")

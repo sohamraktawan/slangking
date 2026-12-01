@@ -20,7 +20,7 @@ class FakeLLM:
         return self
 
     def invoke(self, messages) -> dict:
-        user_text = messages[-1][1]
+        user_text = messages[-1][1]  # (role, text) tuples, as ask_structured sends them
         self.prompts.append(user_text)
         raw = AIMessage(
             "", usage_metadata={"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
@@ -47,7 +47,7 @@ class ScriptedAgentLLM:
         self.calls = 0
 
     def bind_tools(self, tools) -> "ScriptedAgentLLM":
-        self.tool_names = [t.name for t in tools]
+        self.tool_names = [getattr(t, "name", getattr(t, "__name__", "")) for t in tools]
         return self
 
     def invoke(self, messages) -> AIMessage:
@@ -59,46 +59,61 @@ class ScriptedAgentLLM:
         return AIMessage("", tool_calls=step, usage_metadata=usage)
 
 
-class JudgeLLM(FakeLLM):
-    """One fake for the Verifier's small structured calls, answering by prompt content:
-    the decision ("Checks:"), meaning fit ("Posts:"), page judging ("Pages:")."""
+class Env:
+    """Everything an agent needs, on mock data: DB, sources, lookups (no LLM), settings."""
 
-    def __init__(self, decision=None, fits=None, same_meaning=True, senses=None):
-        """decision: one VerifierDecision, or a list (one per Verifier run, in order).
-        senses: sense labels to hand out to the posts in turn (None = no labels)."""
-        self.decision, self.fits, self.same_meaning = decision, fits, same_meaning
-        self.senses = senses
-        super().__init__(self._answer)
-
-    def _answer(self, prompt: str):
+    def __init__(self, blocklist_words: str = "badword", **settings):
         import re
+        import threading
 
-        from slangking.schemas import (
-            MeaningFit,
-            PageJudgement,
-            PageJudgements,
-            PostFit,
-            VerifierDecision,
-        )
+        from slangking import db
+        from slangking.budget import BudgetGuard
+        from slangking.config import Settings
+        from slangking.lookups import make_lookups
+        from slangking.sources.mock import MockSource
 
-        if "\nChecks:\n" in prompt:
-            if isinstance(self.decision, list):
-                return self.decision.pop(0)
-            return self.decision or VerifierDecision(verdict="accept", reason="checks are fine")
-        if "\nPages:\n" in prompt:
-            urls = re.findall(r"^- (\S+) \|", prompt, re.M)
-            return PageJudgements(
-                pages=[PageJudgement(url=u, same_meaning=self.same_meaning, date="2026-01-01")
-                       for u in urls]
-            )  # fmt: skip
-        numbers = [int(n) for n in re.findall(r"^\[(\d+)\]", prompt, re.M)]
-        fits = self.fits if self.fits is not None else 1.0
-        cut = round(len(numbers) * fits)
-        names = self.senses or []
-        return MeaningFit(
-            senses=names,
-            posts=[
-                PostFit(number=n, fits=i < cut, sense=(i % len(names)) + 1 if names else 0)
-                for i, n in enumerate(numbers)
-            ],
-        )
+        self.conn = db.connect(":memory:")
+        self.lock = threading.Lock()
+        self.x = BudgetGuard(MockSource("x"), self.conn, 10_000, 0.0)
+        self.bluesky = BudgetGuard(MockSource("bluesky"), self.conn, 10_000, 0.0)
+        self.lookups = make_lookups(self.conn, "mock", None, [], 1, 7, self.lock)
+        self.settings = Settings(_env_file=None, **settings)
+        self.blocklist = re.compile(rf"(?<!\w)(?:{blocklist_words})(?!\w)", re.I)
+
+
+def seed_decoded(
+    conn,
+    term: str,
+    day,
+    meaning: str = "too much context",
+    handle: str = "ann_h",
+    example: str = "i'm a context goblin",
+    verdict: str = "rising",
+) -> None:
+    """A term with one example post, an investigation and a decoding, ready to publish."""
+    from slangking import db
+
+    post_id = f"p_{term.replace(' ', '_')}"
+    conn.execute(
+        "INSERT INTO posts VALUES ('x', ?, 'a1', ?, '2020-01-01', ?, 't', ?, 'c', 'q')",
+        (post_id, handle, example, day.isoformat()),
+    )
+    db.save_candidate(conn, term, "seen in 3 posts by 3 accounts today. unknown: new", day,
+                      [{"platform": "x", "id": post_id}])  # fmt: skip
+    db.save_investigation(
+        conn, term=term, day=day, verdict=verdict, kind="new_slang", reason="it grows",
+        confidence=0.8, recheck_on=None, tool_rounds=2, model="fake", created_at="t",
+        signals={
+            "posts_per_day": [{"day": day.isoformat(), "x": 5, "bluesky": 1}],
+            "web_pages": [{"url": "https://ok.example", "title": "t", "says": "fine",
+                           "date": None},
+                          {"url": "https://bad.example", "title": "badword page", "says": "",
+                           "date": None}],
+        },
+    )  # fmt: skip
+    db.set_status(conn, term, verdict, "it grows", day)
+    db.save_decoding(
+        conn, term=term, day=day, meaning=meaning, usage="noun", who_uses_it="ML engineers",
+        other_senses=[], confidence=0.7, evidence_note="posts", example_posts=[f"x:{post_id}"],
+        sources=[], posts_read=10, tool_rounds=3, model="fake", created_at="t",
+    )  # fmt: skip

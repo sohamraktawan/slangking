@@ -13,7 +13,7 @@ How the code is built: `docs/ARCHITECTURE.md`. Keep it up to date when a stage c
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 5, part 2: scoring (reads `accepted` terms), Hunter (re-checks `watchlist`), lifecycle and lead time. Stage 5 part 1 is done on mock data: the Verifier replaced the Skeptic debate (clean context, mandatory plain-code checks, grounded tool checks, accept/reject/disputed routing, one re-check, VERIFIER_MODE eval switch). First eval: on mock data `fixed` and `agent` modes give the same verdicts, agent costs 3x (`slangking verifier-eval`). Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts (Stage 2); confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged; concentration and the evidence gate leave out our curated accounts' timelines (we oversample them; see docs/ARCHITECTURE.md) (Update this line as stages are completed.)
+Stage 5: the pipeline is collector → Scout → safety → Investigator (is it rising? rising / too_early / not_rising) → Decoder (what does it mean?) → publish → website, done on mock data. Next (only when asked): Lifecycle Manager (owns the watchlist of published words, re-checks them on X and Bluesky, adds to each published list), Website Manager, Improver. Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts; evals and confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged. (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+
@@ -26,8 +26,10 @@ Stage 5, part 2: scoring (reads `accepted` terms), Hunter (re-checks `watchlist`
 - pytest for tests
 
 ## Key rules
-- Not everything is an agent. Collector and scoring are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Verifier) are LangGraph agents; both run the shared loop in `agent_loop.py`. The Verifier's mandatory checks (moderation, account concentration) are plain code and always run first.
+- Not everything is an agent. Collector and publish are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Decoder) are LangGraph agents; both run the shared loop in `agent_loop.py` and answer through a tool call.
+- No hard-coded decision rules (like "3 days / 5 accounts"): code measures (counts, shares, pages, papers), agents decide. Budgets are cost caps, not decision rules.
+- Use Haiku sparingly. Mock data and mock lookups are plain code: never an LLM.
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
 - Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.
-- Agents get a per-term budget (Investigator: posts; Verifier: tool calls, fresh posts, cost) and must decide when they have enough evidence.
-- Every Verifier check must be grounded: computed by code from a tool result, with a measured value, threshold and evidence. Checks without evidence are discarded.
+- Agents get a per-term budget (posts, tool rounds, one web search) and must decide when they have enough evidence.
+- Never trust the LLM where code can check: counts come from code, examples must be posts the agent read, sources must be URLs a tool returned, public text never names an account.

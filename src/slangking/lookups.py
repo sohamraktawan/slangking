@@ -1,10 +1,11 @@
-"""External lookups for the Verifier: web explainer pages, Wikipedia/Wikidata entities,
-arXiv papers. Each has a mock version (deterministic, free) and a live one.
-VERIFIER_LOOKUPS=mock|live picks them; results are cached in `lookup_cache`.
+"""External lookups for the agents: web pages that explain a term, Wikipedia/Wikidata
+entries, arXiv papers. Each has a mock version (plain code, free) and a live one.
+LOOKUPS=mock|live picks them; results are cached in `lookup_cache`, so when the Investigator
+and later the Decoder ask the same thing, only the first call costs anything.
 
-Web search reuses what we measured in Stage 5 part 1: the basic web_search_20250305 tool
-(the dynamic-filtering version once cited a URL "from memory"), crawler-accessible domains
-only, and only URLs that really came back from the search count.
+Live web search: the basic web_search_20250305 tool (the dynamic-filtering version once cited
+a URL "from memory"), crawler-accessible domains only, and only URLs that really came back
+from the search count.
 """
 
 import html
@@ -23,9 +24,8 @@ import httpx
 from langchain_core.language_models import BaseChatModel
 
 from slangking import db
-from slangking.llm import ask_structured
-from slangking.prompts import PAGE_JUDGE_PROMPT, WEB_SEARCH_PROMPT
-from slangking.schemas import PageJudgement, PageJudgements
+from slangking.prompts import WEB_SEARCH_PROMPT
+from slangking.schemas import WebPage, WebPages
 from slangking.sources.mock import MOCK_ENTITIES, mock_arxiv, mock_web_pages
 
 WEB_SEARCH_TOOL = "web_search_20250305"
@@ -45,42 +45,32 @@ class Usage:
 
 @dataclass
 class WebResult:
-    pages: list[PageJudgement]  # only pages that really came back from the search
-    query_note: str  # what was searched, for evidence when nothing was found
+    pages: list[WebPage]  # only pages that really came back from the search
+    note: str  # what was searched
     usage: Usage = field(default_factory=Usage)
 
 
-# --- web: explainer pages for THIS meaning ---------------------------------------------------
+# --- web: pages that explain the term ----------------------------------------------------
 
 
 class MockWeb:
-    """Mock pages, judged by a real (cheap) LLM call: does each page match the meaning?"""
+    """Mock pages from sources/mock.py. Plain code: no LLM call."""
 
-    def __init__(self, judge_llm: BaseChatModel):
-        self.judge_llm = judge_llm
-
-    def search(self, term: str, meaning: str, day: date) -> WebResult:
-        pages = mock_web_pages(term, day)
-        if not pages:
-            return WebResult([], f'mock web search for "{term}": 0 results', Usage(api_calls=1))
-        listing = "\n".join(
-            f"- {p['url']} | {p['title']} | {p['date']} | {p['text']}" for p in pages
-        )
-        prompt = f'Term: "{term}"\nClaimed meaning: {meaning}\n\nPages:\n{listing}'
-        reply = ask_structured(self.judge_llm, PageJudgements, PAGE_JUDGE_PROMPT, prompt)
-        judged = reply.parsed.pages if reply.parsed else []
-        real = {p["url"] for p in pages}
-        usage = Usage(1, 0, reply.input_tokens, reply.output_tokens)
-        return WebResult([j for j in judged if j.url in real], f"{len(pages)} pages", usage)
+    def search(self, term: str, day: date) -> WebResult:
+        pages = [
+            WebPage(url=p["url"], title=p["title"], says=p["text"], date=p["date"])
+            for p in mock_web_pages(term, day)
+        ]
+        return WebResult(pages, f'mock web search for "{term}"', Usage(api_calls=1))
 
 
 class LiveWeb:
-    """One Claude call with Anthropic's server-side web search, judging each page."""
+    """One Claude call with Anthropic's server-side web search (~$0.01 per search)."""
 
     def __init__(self, llm: BaseChatModel, domains: list[str], max_searches: int):
         self.llm, self.domains, self.max_searches = llm, domains, max_searches
 
-    def search(self, term: str, meaning: str, day: date) -> WebResult:
+    def search(self, term: str, day: date) -> WebResult:
         tool = {
             "type": WEB_SEARCH_TOOL,
             "name": "web_search",
@@ -88,10 +78,7 @@ class LiveWeb:
             "allowed_domains": self.domains,
         }
         msg = self.llm.bind_tools([tool]).invoke(
-            [
-                ("system", WEB_SEARCH_PROMPT),
-                ("human", f'Term: "{term}"\nClaimed meaning: {meaning}\nToday: {day}'),
-            ]
+            [("system", WEB_SEARCH_PROMPT), ("human", f'Term: "{term}"\nToday: {day}')]
         )
         usage = msg.usage_metadata or {}
         searches = (msg.response_metadata.get("usage") or {}).get("server_tool_use") or {}
@@ -120,11 +107,11 @@ def result_urls(content: list) -> set[str]:
     return urls
 
 
-def parse_pages(text: str) -> list[PageJudgement]:
+def parse_pages(text: str) -> list[WebPage]:
     """The model's JSON answer; anything unreadable counts as no pages."""
     match = re.search(r"\{.*\}", text, re.S)
     try:
-        return PageJudgements.model_validate(json.loads(match.group(0))).pages
+        return WebPages.model_validate(json.loads(match.group(0))).pages
     except (AttributeError, ValueError):
         return []
 
@@ -216,7 +203,7 @@ class LiveArxiv:
         return {"total": total, "papers": papers}, Usage(api_calls=1)
 
 
-# --- the facade the Verifier uses (with the cache) -------------------------------------------
+# --- the facade the agents use (with the cache) ----------------------------------------------
 
 
 class Lookups:
@@ -226,14 +213,13 @@ class Lookups:
         self.conn, self.web_client, self.entities, self.arxiv_client = conn, web, entities, arxiv
         self.cache_days, self.db_lock = cache_days, db_lock
 
-    def web(self, term: str, meaning: str, day: date) -> WebResult:
+    def web(self, term: str, day: date) -> WebResult:
         def fetch():
-            r = self.web_client.search(term, meaning, day)
-            return {"pages": [p.model_dump() for p in r.pages], "note": r.query_note}, r.usage
+            r = self.web_client.search(term, day)
+            return {"pages": [p.model_dump() for p in r.pages], "note": r.note}, r.usage
 
-        data, usage = self._cached("web", f"{term}|{meaning}", day, fetch)
-        pages = [PageJudgement(**p) for p in data["pages"]]
-        return WebResult(pages, data["note"], usage)
+        data, usage = self._cached("web", term, day, fetch)
+        return WebResult([WebPage(**p) for p in data["pages"]], data["note"], usage)
 
     def entity(self, term: str, day: date) -> tuple[list[dict], Usage]:
         return self._cached("entity", term, day, lambda: self.entities.lookup(term))
@@ -255,15 +241,15 @@ class Lookups:
 def make_lookups(
     conn: sqlite3.Connection,
     mode: str,
-    judge_llm: BaseChatModel,
+    web_llm: BaseChatModel | None,  # only for live web search
     web_domains: list[str],
     max_searches: int,
     cache_days: int,
     db_lock: threading.Lock,
 ) -> Lookups:
     if mode == "mock":
-        return Lookups(conn, MockWeb(judge_llm), MockEntities(), MockArxiv(), cache_days, db_lock)
-    live_web = LiveWeb(judge_llm, web_domains, max_searches)
+        return Lookups(conn, MockWeb(), MockEntities(), MockArxiv(), cache_days, db_lock)
+    live_web = LiveWeb(web_llm, web_domains, max_searches)
     return Lookups(conn, live_web, LiveEntities(), LiveArxiv(), cache_days, db_lock)
 
 

@@ -10,7 +10,7 @@ import sqlite3
 from datetime import UTC, date, datetime
 
 from slangking import db
-from slangking.sources.base import Post, Source
+from slangking.sources.base import Account, Post, Source
 
 
 class BudgetGuard:
@@ -46,6 +46,22 @@ class BudgetGuard:
 
         endpoint = "search_questions" if questions else "search_term"
         return self._fetch(endpoint, term, limit, day, community, fetch)
+
+    def count_term(
+        self, term: str, since: date, until: date, day: date, community: str, questions=False
+    ) -> dict:
+        """Posts per day containing `term` (numbers only, no posts read, so no post budget).
+        Logged as one call; on real X the counts endpoint is billed per request."""
+        counts = self.source.count_term(term, since, until, questions)
+        endpoint = "count_questions" if questions else "count_term"
+        self._log(day, community, endpoint, f"{term} {since}..{until}", 0)
+        return counts
+
+    def user_profile(self, handle: str, day: date, community: str) -> Account:
+        """One author's profile (bio, followers, account age). Logged; reads no posts."""
+        account = self.source.user_profile(handle)
+        self._log(day, community, "user_profile", handle, 0)
+        return account
 
     def replies(
         self, post_id: str, post_text: str, limit: int, day: date, community: str

@@ -1,20 +1,19 @@
-"""The agent loop both agents use (Investigator and Skeptic), built by hand in LangGraph:
+"""The agent loop both agents use (Investigator and Decoder), built by hand in LangGraph:
 
-    START -> agent -> should_continue? --yes--> tools -> budget left? --yes--> agent (loop)
-                            |                                 |
-                            no                                no
-                            v                                 v
-                         conclude -> END  <-------------------+
+    START -> agent -> route?
+                        |-- called the answer tool -------------------> finish -> END
+                        |-- asked for tools, budget and rounds left --> tools -> agent (loop)
+                        '-- anything else (no tools, budget gone) ----> force  -> END
 
-- agent:    the LLM with tools bound. Answers with tool calls, or a note when it's done.
-- should_continue: plain code. Loops only if the LLM asked for tools AND budget and
-            rounds remain. The LLM chooses *what* to look at; code enforces the *limits*.
-            Each agent brings its own budget check (has_budget).
-- tools:    LangGraph's ToolNode runs the requested tools and adds their results.
-- conclude: agent-specific; turns what was gathered into a structured result.
-
-The two agents (Investigator, Verifier) differ only in prompt, tools, budget and
-conclude step.
+- agent:  the LLM with the agent's tools AND its answer schema bound as one more tool
+          (e.g. "RisingVerdict"). It answers by calling that tool, so the final answer
+          costs no extra LLM call.
+- route:  plain code. The LLM chooses *what* to look at; code enforces the *limits*.
+- tools:  LangGraph's ToolNode runs the requested tools (in parallel threads) and adds
+          their results to the conversation. Back to the agent only if budget is left.
+- finish: reads the answer tool's arguments into the schema (validated by Pydantic).
+- force:  the agent stopped without answering (or ran out of budget): one structured
+          call over a text transcript of the conversation gets the answer anyway.
 """
 
 from collections.abc import Callable
@@ -23,13 +22,16 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AnyMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
+from pydantic import BaseModel, ValidationError
 
 from slangking import db
+from slangking.llm import ask_structured
+from slangking.prompts import FINAL_ANSWER_PROMPT
 
 
 class LoopState(TypedDict, total=False):
@@ -38,13 +40,13 @@ class LoopState(TypedDict, total=False):
     # appends m to the list instead of replacing it. That's how the conversation grows.
     messages: Annotated[list[AnyMessage], add_messages]
     rounds: int  # how many times the agent node has run
-    result: dict[str, Any]  # set by conclude
+    answer: Any  # the answer schema instance, or None; set by finish / force
 
 
 @dataclass
 class Models:
     agent: BaseChatModel  # picks tools (default effort: real decisions)
-    conclude: BaseChatModel  # writes the final structured answer (low effort)
+    conclude: BaseChatModel  # the forced final answer (low effort)
     provider: str
     name: str
 
@@ -53,61 +55,74 @@ def build_agent_loop(
     conn,
     models: Models,
     tools: list,
+    answer_schema: type[BaseModel],
     has_budget: Callable[[], bool],
     max_rounds: int,
     system_prompt: str,
     purpose: str,  # e.g. "investigator", for the llm_calls log
-    conclude: Callable[[LoopState], dict],
-    on_usage: Callable[[dict], None] | None = None,  # e.g. the Verifier's cost budget
 ) -> CompiledStateGraph:
-    agent_llm = models.agent.bind_tools(tools)  # tells the LLM which tools exist
+    answer_name = answer_schema.__name__
+    agent_llm = models.agent.bind_tools([*tools, answer_schema])  # tells the LLM what exists
 
     def agent(state: LoopState) -> dict:
         start = datetime.now(UTC)
         reply = agent_llm.invoke([SystemMessage(system_prompt), *state["messages"]])
         latency = round((datetime.now(UTC) - start).total_seconds() * 1000)
         log_call(conn, models, purpose, reply.usage_metadata, latency)
-        if on_usage:
-            on_usage(reply.usage_metadata or {})
         return {"messages": [reply], "rounds": state["rounds"] + 1}
 
-    def should_continue(state: LoopState) -> str:
-        wants_tools = bool(state["messages"][-1].tool_calls)
-        if wants_tools and has_budget() and state["rounds"] < max_rounds:
+    def route(state: LoopState) -> str:
+        calls = state["messages"][-1].tool_calls
+        if any(c["name"] == answer_name for c in calls):
+            return "finish"
+        if calls and has_budget() and state["rounds"] < max_rounds:
             return "tools"
-        return "conclude"
+        return "force"
+
+    def finish(state: LoopState) -> dict:
+        call = next(c for c in state["messages"][-1].tool_calls if c["name"] == answer_name)
+        try:
+            return {"answer": answer_schema.model_validate(call["args"])}
+        except ValidationError:
+            return force(state)  # malformed answer: ask once more, structured
+
+    def force(state: LoopState) -> dict:
+        # The conversation goes in as plain text: a request containing tool calls must also
+        # define the tools, which a structured-output call can't do.
+        prompt = transcript(state["messages"]) + "\n\n" + FINAL_ANSWER_PROMPT
+        reply = ask_structured(models.conclude, answer_schema, system_prompt, prompt)
+        log_call(conn, models, f"{purpose}_final", reply.usage, reply.latency_ms)
+        return {"answer": reply.parsed}
 
     g = StateGraph(LoopState)
     g.add_node("agent", agent)
     g.add_node("tools", ToolNode(tools))
-    g.add_node("conclude", conclude)
+    g.add_node("finish", finish)
+    g.add_node("force", force)
     g.add_edge(START, "agent")
-    g.add_conditional_edges("agent", should_continue, ["tools", "conclude"])
-    # Budget gone after the tools ran: skip the extra LLM turn, it couldn't call anything.
+    g.add_conditional_edges("agent", route, ["tools", "finish", "force"])
+    # Budget gone after the tools ran: answer now (an extra agent turn couldn't use tools).
     g.add_conditional_edges(
-        "tools", lambda state: "agent" if has_budget() else "conclude", ["agent", "conclude"]
+        "tools", lambda state: "agent" if has_budget() else "force", ["agent", "force"]
     )
-    g.add_edge("conclude", END)
+    g.add_edge("finish", END)
+    g.add_edge("force", END)
     return g.compile()
 
 
 def run_loop(
     graph: CompiledStateGraph,
     term: str,
-    messages: list[BaseMessage],
+    first_message: str,
     on_step: Callable[[str, dict], None] | None = None,
 ) -> dict:
-    """Run a compiled loop from `messages` and return its final values.
-
-    `messages` can be a fresh conversation (one HumanMessage) or an earlier one plus a new
-    request (the Investigator's re-check). The returned "messages" is the whole
-    conversation, so it can be continued later.
+    """Run a compiled loop and return its final values (answer, rounds, messages).
 
     stream(stream_mode="updates") yields {node_name: what_it_returned} after each step,
     so callers can show progress live.
     """
-    start = {"term": term, "messages": list(messages), "rounds": 0}
-    final: dict = {"rounds": 0, "result": {}, "messages": list(start["messages"])}
+    start = {"term": term, "messages": [HumanMessage(first_message)], "rounds": 0}
+    final: dict = {"rounds": 0, "answer": None, "messages": list(start["messages"])}
     for step in graph.stream(start, stream_mode="updates"):
         for node, update in step.items():
             final["messages"] += update.get("messages", [])
@@ -117,17 +132,30 @@ def run_loop(
     return final
 
 
-def close_open_tool_calls(messages: list[BaseMessage]) -> list[BaseMessage]:
-    """If a conversation stopped right after the LLM asked for tools (budget ran out), the
-    API requires an answer to each call before anything else: say they weren't run.
-    Call this on an old conversation BEFORE appending a new message to it."""
-    messages = list(messages)
-    last_ai = next((m for m in reversed(messages) if m.type == "ai"), None)
-    answered = {m.tool_call_id for m in messages if m.type == "tool"}
-    for call in getattr(last_ai, "tool_calls", None) or []:
-        if call["id"] not in answered:
-            messages.append(ToolMessage("Not run: budget exhausted.", tool_call_id=call["id"]))
-    return messages
+def transcript(messages: list[BaseMessage]) -> str:
+    """The conversation as plain text: requests, tool calls and their results."""
+    lines = []
+    for m in messages:
+        if m.type == "human":
+            lines.append(f"Request: {m.text}")
+        elif m.type == "ai":
+            if m.text:
+                lines.append(f"Agent: {m.text}")
+            lines += [f"Agent calls {c['name']}({c['args']})" for c in m.tool_calls]
+        elif m.type == "tool":
+            lines.append(f"Result: {m.text}")
+    return "\n".join(lines)
+
+
+def tool_call_log(messages: list[BaseMessage]) -> list[dict]:
+    """Every tool call in a finished conversation with (the start of) its result."""
+    results = {m.tool_call_id: m.text for m in messages if m.type == "tool"}
+    return [
+        {"tool": c["name"], "args": c["args"], "result": results.get(c["id"], "")[:500]}
+        for m in messages
+        if m.type == "ai"
+        for c in m.tool_calls
+    ]
 
 
 def log_call(conn, models: Models, purpose: str, usage: dict | None, latency_ms: int) -> None:

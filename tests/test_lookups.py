@@ -1,8 +1,6 @@
 import threading
 from datetime import date
 
-from fakes import JudgeLLM
-
 from slangking import db
 from slangking.lookups import (
     Lookups,
@@ -28,17 +26,19 @@ def test_only_real_search_results_count() -> None:
 
 
 def test_parse_pages() -> None:
-    text = 'Here: {"pages": [{"url": "https://a.example", "same_meaning": true, "date": null}]}'
-    assert [p.url for p in parse_pages(text)] == ["https://a.example"]
+    text = 'Here: {"pages": [{"url": "https://a.example", "says": "charm", "date": null}]}'
+    [page] = parse_pages(text)
+    assert page.url == "https://a.example" and page.says == "charm"
     assert parse_pages("no json here") == []
     assert parse_pages('{"pages": "broken"}') == []
 
 
 def test_mock_web_only_shows_pages_that_exist_on_that_day() -> None:
-    web = MockWeb(JudgeLLM())
-    assert web.search("context goblin", "m", date(2026, 11, 22)).pages == []
-    later = web.search("context goblin", "m", date(2026, 11, 23)).pages
+    web = MockWeb()  # plain code: no LLM
+    assert web.search("context goblin", date(2026, 11, 22)).pages == []
+    later = web.search("context goblin", date(2026, 11, 23)).pages
     assert {p.url for p in later} >= {"https://news.example/context-goblin"}
+    assert "charisma" in web.search("rizz", DAY).pages[0].says
 
 
 def test_mock_entities_and_arxiv() -> None:

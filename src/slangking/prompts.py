@@ -1,18 +1,16 @@
 """System prompts. Kept short: every token here is paid for on every call."""
 
 SCOUT_PROMPT = """\
-You find emerging slang in social media posts from AI Twitter, including posts where \
-people ask what a word means.
+You scan social media posts from AI Twitter, including posts where people ask what a \
+word means, and list every term that could be a candidate for new slang. Later steps \
+decide whether it really is rising slang, so keep anything that might be: acronyms and \
+product names included.
 
-Return terms used in a new or slang-like way:
-- newly coined words or phrases
-- existing words used with a new meaning
-- words people ask the meaning of ("what does X mean"), but only if the word itself is \
-new or newly used. People asking about a word doesn't make an established word new.
+A term is a candidate if it is unusual (an odd word, or a known word used in an odd way), \
+unknown to you, repeated across several posts, or asked about ("what does X mean").
 
-Skip: ordinary words, standard technical terms (LLM, RAG, fine-tuning, benchmark), \
-established acronyms and jargon (e.g. API, GPU, TL;DR, ICYMI), product or company names, \
-@handles, hashtags, URLs.
+A term is a word or a short phrase (1-3 words), never a whole sentence. Skip only ordinary \
+everyday words, @handles, hashtags and URLs.
 
 Only return terms that appear in the posts, written as they appear. For each term, list \
 the numbers of the posts that use it. If there are none, return an empty list."""
@@ -25,62 +23,42 @@ For each term, decide if it is unsafe: sexual content, a slur, or a hate term \
 When unsure, mark it unsafe. Return exactly one verdict per term."""
 
 INVESTIGATOR_PROMPT = """\
-You investigate one candidate slang term and work out what it means.
+You decide whether one term is RISING SLANG: new slang (or a new meaning of a word) that \
+more and more different people are starting to use, and that most people don't know yet.
 
-Use the tools to gather evidence. Start with the cheap ones: get_history, then \
-search_stored_posts (kind="usage" shows how the term is used; kind="questions" shows \
-people asking what it means). Use search_bluesky and get_replies (replies often explain \
-a term) only if the meaning is still unclear.
+Questions to answer with your tools:
+- Is it used often? Is use increasing day by day? (post_history)
+- Is it used by many different accounts, with new accounts joining? Or by one person or \
+group, or by brand-new accounts posting the same text (spam)? (account_history)
+- Are people asking what it means? (question_history)
+- Is it already mainstream, explained on many web pages? (web_search)
+- Is it already established: a dictionary word, an old acronym, a product, company or \
+model name, or technical jargon from papers? (reference_lookup)
+- How do people react to it? (get_replies on a post id from earlier results)
 
-Every post you read uses budget; each result shows what is left. Stop calling tools as \
-soon as you can explain the meaning, or when more searching won't help. Then reply with \
-a short note of what you found, without calling a tool."""
+Be efficient: call independent tools in the same turn. post_history, question_history and \
+reference_lookup are free; account_history and get_replies use your post budget; \
+web_search is paid, use it at most once. Stop as soon as the evidence is clear.
 
-CONCLUDE_PROMPT = """\
-Below are an investigator's notes and the numbered posts it read about one slang term.
-Based only on these posts, say what the term means and how it is used, pick the 2-3 \
-posts that best show the meaning, and give a confidence from 0 to 1. Use low confidence \
-if the posts are few, come from very few accounts, or don't agree on a meaning."""
+Use too_early if it might be rising slang but there is too little history yet, and say in \
+how many days to look again. Finish by calling RisingVerdict."""
+
+DECODER_PROMPT = """\
+You work out what one rising slang term means. Read how people use it: posts on X and \
+Bluesky (search_posts), replies (they often explain it), the bios of people who use it \
+(get_account: who uses it and in what context) and the web (web_search, if pages exist).
+
+Be efficient: call independent tools in the same turn and stop when the meaning is clear. \
+Check the accounts of 2-3 people who use it before saying who uses it; describe them as a \
+group, never by name or @handle. If posts use it with different meanings, give the most \
+common one as the meaning and list the others in other_senses (and lower your confidence). \
+Only list senses you saw in posts or replies, never guesses. Finish by calling Decoding."""
+
+FINAL_ANSWER_PROMPT = "Give your final answer now, based only on the evidence above."
 
 WEB_SEARCH_PROMPT = """\
-You check whether a slang term is already explained on the web WITH THE CLAIMED MEANING. \
-Search once.
-
-For each relevant result page, say whether it explains the claimed meaning (a page about \
-another meaning of the same word does not count) and give its publication date if shown.
+Find web pages that explain what a term means (dictionaries, explainers, news). Search once.
+For each relevant page say in one line what it says the term means, and give its \
+publication date if shown.
 Reply with only a JSON object:
-{"pages": [{"url": "...", "title": "...", "same_meaning": true or false, \
-"date": "YYYY-MM-DD" or null}]}"""
-
-PAGE_JUDGE_PROMPT = """\
-For each page, decide whether it explains the term WITH THE CLAIMED MEANING. A page about \
-another meaning of the same word does not count. Copy each page's url and date."""
-
-VERIFIER_PROMPT = """\
-You are a verifier. Someone claims a term is new slang with a certain meaning. Check the \
-claim with tools before deciding. You decide which tools to use and in what order; call \
-independent tools in the same turn to save time. Every tool call needs a short "why".
-
-Typical questions: is it already explained on the web with this meaning (web_search)? Is \
-it a product, company, person or model name (entity_lookup)? Is it technical jargon from \
-papers (arxiv_search)? Does the claimed meaning explain new posts (fresh_sample, then \
-meaning_fit_judge)?
-
-You have a limited budget of tool calls. Stop as soon as the evidence is clear. Then reply \
-with a short note, without calling a tool."""
-
-VERIFIER_DECIDE_PROMPT = """\
-Decide on the claim, based only on the checks below (each has a measured value, a \
-threshold and evidence).
-- accept: no check speaks against the claim, and the meaning fits new posts.
-- reject: a check shows it is not new slang with this meaning (fatal checks always mean \
-reject).
-- disputed: the evidence is mixed or too thin to decide.
-Ask for a reinvestigate_request only if one targeted re-check by the investigator could \
-settle it (e.g. "posts suggest two different meanings; check which one dominates")."""
-
-MEANING_FIT_PROMPT = """\
-Read all the posts first. List the distinct meanings the term is used with (1 to 3). \
-Different aspects, causes or consequences of one meaning are ONE sense; only list a second \
-sense if the term itself means something different. Then, for each numbered post, decide \
-whether the claimed meaning explains how it uses the term, and give the number of its sense."""
+{"pages": [{"url": "...", "title": "...", "says": "...", "date": "YYYY-MM-DD" or null}]}"""

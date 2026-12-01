@@ -1,6 +1,6 @@
 """The main daily graph (LangGraph).
 
-    START -> collect -> scout -> safety -> review -> END
+    START -> collect -> scout -> safety -> investigate -> decode -> publish -> END
 
 How LangGraph works here:
 - State (DailyState): a dict that flows through the graph. Each node receives the
@@ -8,10 +8,10 @@ How LangGraph works here:
 - Context: things every node needs but that aren't "data of this run" (DB connection,
   LLMs, sources). Passed once at invoke(..., context=...) and read via runtime.context.
   Tests pass fakes here.
-- Nodes are plain functions. Being in a graph doesn't make something an agent.
-- The review node runs the pipeline (pipeline.py) for each candidate with enough evidence:
-  the Investigator, then the Verifier (each an agent with its own graph), then routing to
-  accepted / discarded / watchlist. "Each agent is a subgraph; one main graph connects them".
+- Nodes are plain functions. Being in a graph doesn't make something an agent: collect,
+  safety and publish are plain code, the Scout is one LLM step, and investigate / decode
+  run an agent (its own small graph, agent_loop.py) per term. "Each agent is a subgraph;
+  one main graph connects them."
 """
 
 import re
@@ -32,11 +32,12 @@ from slangking.budget import BudgetGuard
 from slangking.collector import CommunityResult, collect
 from slangking.communities import Community
 from slangking.config import Settings
+from slangking.decoder import decode
+from slangking.investigator import investigate
 from slangking.lookups import Lookups
-from slangking.pipeline import PipelineKit, run_pipeline
+from slangking.publish import publish_term
 from slangking.safety import filter_candidates
 from slangking.scout import Candidate, run_scout
-from slangking.verifier_checks import outside_accounts
 
 
 class DailyState(TypedDict, total=False):
@@ -45,7 +46,9 @@ class DailyState(TypedDict, total=False):
     candidates: list[Candidate]  # set by scout
     kept: list[str]  # set by safety
     blocked: list[str]  # set by safety
-    reviewed: dict[str, str]  # term -> accepted | discarded | watchlist | ..., set by review
+    investigated: dict[str, str]  # term -> rising | too_early | not_rising | no answer
+    decoded: dict[str, str]  # term -> confidence, or "no meaning"
+    published: dict[str, str]  # term -> published | removed | not decoded
 
 
 @dataclass
@@ -59,7 +62,7 @@ class Context:
     communities: list[Community]
     blocklist: re.Pattern
     investigator: Models
-    verifier: Models
+    decoder: Models
     lookups: Lookups
     lock: threading.Lock  # the one DB lock (shared with lookups and the agents' tools)
 
@@ -96,33 +99,42 @@ def safety_node(state: DailyState, runtime: Runtime[Context]) -> dict:
         candidates=state["candidates"],
         blocklist=ctx.blocklist,
     )
-    for c in kept:  # only safe terms (with clean example posts) are saved
-        db.save_candidate(ctx.conn, c.term, c.why, state["day"], c.posts)
+    for c in kept:  # only safe terms (with clean posts) are saved
+        db.save_candidate(ctx.conn, c.term, c.reason, state["day"], c.posts)
     return {"kept": [c.term for c in kept], "blocked": blocked}
 
 
-def review_node(state: DailyState, runtime: Runtime[Context]) -> dict:
+def investigate_node(state: DailyState, runtime: Runtime[Context]) -> dict:
+    """New candidates (in the Scout's order) and too_early terms whose recheck day came."""
+    ctx, day = runtime.context, state["day"]
+    new = set(db.terms_with_status(ctx.conn, "candidate"))
+    todo = db.due_rechecks(ctx.conn, day) + [t for t in state["kept"] if t in new]
+    todo = list(dict.fromkeys(todo))[: ctx.settings.max_investigations_per_day]
+    out = {}
+    for term in todo:
+        verdict = investigate(ctx.conn, term, day, ctx.investigator, ctx.x, ctx.bluesky,
+                              ctx.lookups, ctx.lock, ctx.settings, ctx.blocklist)  # fmt: skip
+        out[term] = verdict.verdict if verdict else "no answer"
+    return {"investigated": out}
+
+
+def decode_node(state: DailyState, runtime: Runtime[Context]) -> dict:
+    """Every rising term not yet published (today's, and any that failed before)."""
+    ctx, day = runtime.context, state["day"]
+    out = {}
+    for term in db.terms_with_status(ctx.conn, "rising")[: ctx.settings.max_decodes_per_day]:
+        d = decode(ctx.conn, term, day, ctx.decoder, ctx.x, ctx.bluesky, ctx.lookups, ctx.lock,
+                   ctx.settings)  # fmt: skip
+        out[term] = f"confidence {d.confidence:.2f}" if d else "no meaning"
+    return {"decoded": out}
+
+
+def publish_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     ctx = runtime.context
-    s = ctx.settings
-    kit = PipelineKit(
-        ctx.conn, s, ctx.investigator, ctx.verifier, ctx.bluesky, ctx.blocklist, ctx.lookups,
-        ctx.lock,
-    )  # fmt: skip
-    waiting = db.terms_with_status(ctx.conn, "candidate")
-    todo = [
-        t for t in state["kept"] if t in waiting and enough_evidence(ctx.conn, t, state["day"], s)
-    ]
-    todo = todo[: s.max_reviews_per_day]
-    return {"reviewed": {term: run_pipeline(kit, term, state["day"]) for term in todo}}
-
-
-def enough_evidence(conn: sqlite3.Connection, term: str, day: date, s: Settings) -> bool:
-    """Plain-code gate: verify a term only once it has been seen on enough days AND is used
-    by enough accounts outside our curated list (curated accounts are early adopters by
-    design; a term only they use is too early to judge, not "concentrated")."""
-    days = db.term_stats(conn, term)["days_seen"]
-    outside = outside_accounts(db.term_author_stats(conn, term, day))
-    return days >= s.review_min_days and outside >= s.review_min_accounts
+    decoded = [t for t, r in state["decoded"].items() if r != "no meaning"]
+    return {
+        "published": {t: publish_term(ctx.conn, t, state["day"], ctx.blocklist) for t in decoded}
+    }
 
 
 def build_graph() -> CompiledStateGraph:
@@ -130,10 +142,14 @@ def build_graph() -> CompiledStateGraph:
     g.add_node("collect", collect_node)
     g.add_node("scout", scout_node)
     g.add_node("safety", safety_node)
-    g.add_node("review", review_node)
+    g.add_node("investigate", investigate_node)
+    g.add_node("decode", decode_node)
+    g.add_node("publish", publish_node)
     g.add_edge(START, "collect")
     g.add_edge("collect", "scout")
     g.add_edge("scout", "safety")
-    g.add_edge("safety", "review")
-    g.add_edge("review", END)
+    g.add_edge("safety", "investigate")
+    g.add_edge("investigate", "decode")
+    g.add_edge("decode", "publish")
+    g.add_edge("publish", END)
     return g.compile()

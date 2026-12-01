@@ -1,9 +1,14 @@
-"""Scout: one LLM step that reads a day's posts and proposes candidate slang terms.
+"""Scout: one LLM step that reads a day's posts and proposes candidate terms.
 
 Not an agent: it doesn't choose tools or loop. Code sends posts in batches, the LLM
-returns structured output, and plain code checks and merges the answers.
+returns structured output, and plain code checks and merges the answers. The Scout keeps
+anything that might be slang (acronyms and product names too); the Investigator decides.
+
+Its reason always starts with counts made by code ("seen in 14 posts by 11 accounts today,
+3 asking what it means"), never by the LLM.
 """
 
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -15,16 +20,42 @@ from slangking.llm import ask_structured
 from slangking.prompts import SCOUT_PROMPT
 from slangking.schemas import ScoutOutput
 
+QUESTION_PHRASES = (
+    "what does",
+    "what's a",
+    "what is a",
+    "meaning of",
+    "why is everyone saying",
+    "who started saying",
+)
+
+
+def is_question(text: str) -> bool:
+    """'what does "context goblin" mean?' -> True; 'I'm a context goblin' -> False."""
+    text = text.lower()
+    return any(phrase in text for phrase in QUESTION_PHRASES)
+
 
 @dataclass
 class Candidate:
     term: str
-    why: str
-    posts: list[dict] = field(default_factory=list)  # every post that uses the term
+    why: str  # the LLM's sentence
+    signals: list[str] = field(default_factory=list)  # unusual / unknown / repeated / asked_about
+    posts: list[dict] = field(default_factory=list)  # every post today that contains the term
 
     @property
     def authors(self) -> int:
         return len({p["author_handle"] for p in self.posts})
+
+    @property
+    def reason(self) -> str:
+        """Counts by code, then the LLM's signals and sentence."""
+        asking = sum(is_question(p["text"]) for p in self.posts)
+        counts = f"seen in {len(self.posts)} posts by {self.authors} accounts today"
+        if asking:
+            counts += f", {asking} asking what it means"
+        signals = ", ".join(self.signals) or "candidate"
+        return f"{counts}. {signals}: {self.why}"
 
 
 def run_scout(
@@ -38,7 +69,8 @@ def run_scout(
     known: set[str] = frozenset(),
     purpose: str = "scout",
 ) -> list[Candidate]:
-    groups = group_by_text(db.posts_on(conn, day))
+    posts = db.posts_on(conn, day)
+    groups = group_by_text(posts)
     texts = list(groups)  # one entry per distinct text
 
     found: dict[str, Candidate] = {}
@@ -63,18 +95,16 @@ def run_scout(
             term = normalize(t.term)
             if not term or term in skip:
                 continue
-            # Hallucination guard: only keep cited posts that really contain the term.
+            # Hallucination guard: a cited post must really contain the term.
             cited = [batch[n - 1] for n in t.post_numbers if 1 <= n <= len(batch)]
-            cited = [text for text in cited if term in text.lower()]
-            if not cited:
+            if not any(term in text.lower() for text in cited):
                 continue
             name = _pick_name(term, known, found)
             candidate = found.setdefault(name, Candidate(name, t.why))
-            for text in cited:
-                candidate.posts.extend(groups[text])  # all posts sharing this text
+            candidate.signals = sorted(set(candidate.signals) | set(t.signals))
 
-    for c in found.values():
-        c.posts = _unique(c.posts)  # the same post can be cited from two batches
+    for c in found.values():  # count every post today that contains the term, not just cited
+        c.posts = [p for p in posts if contains(p["text"], c.term)]
     ranked = sorted(found.values(), key=lambda c: c.authors, reverse=True)
     return ranked[:max_candidates]
 
@@ -113,12 +143,11 @@ def group_by_text(posts: list[dict]) -> dict[str, list[dict]]:
 
 
 def normalize(term: str) -> str:
-    """'  "Context Goblin" ' -> 'context goblin'"""
-    return " ".join(term.strip().strip("\"'“”‘’").lower().split())
+    """'  "Context Goblin" ' -> 'context goblin'; '$GPTCOIN' -> 'gptcoin' (cashtag)"""
+    return " ".join(term.strip().strip("\"'“”‘’").lstrip("$#").lower().split())
 
 
-def _unique(posts: list[dict]) -> list[dict]:
-    seen: dict[tuple[str, str], dict] = {}
-    for p in posts:
-        seen.setdefault((p["platform"], p["id"]), p)
-    return list(seen.values())
+def contains(text: str, term: str) -> bool:
+    """The term starts a word in the text: 'sloptimize' matches 'sloptimized',
+    'moe' doesn't match 'someone'."""
+    return re.search(rf"(?<!\w){re.escape(term)}", text.lower()) is not None

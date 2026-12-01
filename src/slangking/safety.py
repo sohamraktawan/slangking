@@ -79,6 +79,17 @@ def filter_candidates(
     return kept, blocked
 
 
+def public_text(text: str, handles: set[str], blocklist: re.Pattern) -> str:
+    """Make agent-written text fit for the website: no @mentions or author handles (we
+    never say who), and nothing from the word list."""
+    text = re.sub(r"@[\w.]+", "someone", text)
+    for h in handles:
+        text = re.sub(rf"\b{re.escape(h)}\b", "someone", text, flags=re.I)
+    if blocklist.search(text):
+        return "(hidden: matched the word list)"
+    return text
+
+
 def _ask_llm(conn, llm, model, candidates, blocklist) -> dict | None:
     lines = []
     for c in candidates:

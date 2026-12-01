@@ -1,186 +1,162 @@
-import json
-import re
-from datetime import date
-from pathlib import Path
+"""The Investigator: its tools on mock data (no LLM), and the agent with scripted LLMs."""
 
-import pytest
-from fakes import FakeLLM, ScriptedAgentLLM, tool_call
+from datetime import date, timedelta
+
+from fakes import Env, FakeLLM, ScriptedAgentLLM, tool_call
 
 from slangking import db
-from slangking.budget import BudgetGuard
-from slangking.investigator import Models, investigate
-from slangking.schemas import Investigation
-from slangking.sources.mock import MockSource
+from slangking.agent_loop import Models
+from slangking.investigator import investigate
+from slangking.investigator_tools import Probe, make_tools
+from slangking.schemas import RisingVerdict
 
-DAY = date(2026, 11, 15)
-TERM = "evalbaiting"
-
-
-@pytest.fixture
-def conn():
-    conn = db.connect(":memory:")
-    # Two stored posts using the term, from two accounts, plus one unrelated post.
-    rows = [
-        ("1", "ann", "evalbaiting season again, every chart starts at 80%"),
-        ("2", "bob", "stop evalbaiting and show me real user tasks"),
-        ("3", "cat", "retrieval is still 80% of the work"),
-    ]
-    for post_id, author, text in rows:
-        conn.execute(
-            "INSERT INTO posts VALUES ('x', ?, ?, ?, '2020-01-01', ?, 't', '2026-11-14', 'c', 'q')",
-            (post_id, author, author, text),
-        )
-    db.save_candidate(conn, TERM, "new word", date(2026, 11, 14), [])
-    return conn
+DAY = date(2026, 11, 10)
 
 
-@pytest.fixture
-def blocklist(tmp_path: Path) -> re.Pattern:
-    from slangking.safety import load_blocklist
-
-    path = tmp_path / "blocklist.txt"
-    path.write_text("badword\n")
-    return load_blocklist(path)
+def _tools(env: Env, posts: int = 60) -> tuple[dict, Probe]:
+    probe = Probe(posts_left=posts)
+    tools = make_tools(env.x, env.bluesky, env.lookups, DAY, probe, 14, env.lock)
+    return {t.name: t for t in tools}, probe
 
 
-def _conclude(numbers=(1, 2), confidence=0.8):
-    return FakeLLM(
-        lambda _: Investigation(
-            meaning="gaming benchmarks for hype",
-            usage="verb, critical tone",
-            example_numbers=list(numbers),
-            confidence=confidence,
-            evidence_note="2 posts from 2 accounts",
-        )
-    )
+def _verdict(**fields) -> dict:
+    base = {"verdict": "rising", "kind": "new_slang", "reason": "grows fast", "confidence": 0.8}
+    return tool_call("RisingVerdict", **{**base, **fields})
 
 
-def _run(conn, blocklist, agent, conclude=None, budget=40, rounds=5, steps=None):
-    models = Models(agent=agent, conclude=conclude or _conclude(), provider="fake", name="fake")
-    bluesky = BudgetGuard(MockSource("bluesky"), conn, 1000, 0.0)
-    on_step = (lambda node, update: steps.append(node)) if steps is not None else None
-    return investigate(conn, TERM, DAY, models, bluesky, blocklist, budget, rounds, on_step)
+def _run(env: Env, term: str, *script, conclude=None):
+    db.save_candidate(env.conn, term, "seen in 5 posts by 5 accounts today. unknown: new", DAY, [])
+    agent = ScriptedAgentLLM(*script)
+    final = FakeLLM(conclude or (lambda _: None))
+    models = Models(agent, final, "fake", "fake")
+    verdict = investigate(env.conn, term, DAY, models, env.x, env.bluesky, env.lookups,
+                          env.lock, env.settings, env.blocklist)  # fmt: skip
+    return verdict, agent, final
 
 
-def test_agent_loop_runs_tools_then_concludes(conn, blocklist) -> None:
-    agent = ScriptedAgentLLM(
-        [tool_call("get_history", term=TERM)],
-        [tool_call("search_stored_posts", term=TERM, limit=10)],
-        "Clear enough: it means gaming benchmarks.",
-    )
-    steps: list[str] = []
-    inv = _run(conn, blocklist, agent, steps=steps)
-    assert steps == ["agent", "tools", "agent", "tools", "agent", "conclude"]
-    assert inv.investigation.meaning == "gaming benchmarks for hype"
-    row = conn.execute("SELECT * FROM investigations").fetchone()
-    assert row["posts_read"] == 2 and row["tool_rounds"] == 3
-    assert json.loads(row["example_posts"]) == ["x:1", "x:2"]
-    assert {r["purpose"] for r in conn.execute("SELECT purpose FROM llm_calls")} == {
-        "investigator",
-        "conclude",
-    }
+# --- tools ---------------------------------------------------------------------------------
 
 
-def test_loop_stops_when_budget_runs_out(conn, blocklist) -> None:
-    search = [tool_call("search_stored_posts", term=TERM, limit=10)]
-    agent = ScriptedAgentLLM(search, search, search, search)
-    steps: list[str] = []
-    _run(conn, blocklist, agent, budget=1, steps=steps)
-    # Budget is 1 post: one search uses it up, then code stops the loop (no extra LLM turn).
-    assert steps == ["agent", "tools", "conclude"]
+def test_post_history_shows_growth_and_is_free() -> None:
+    env = Env()
+    tools, probe = _tools(env)
+    text = tools["post_history"].invoke({"term": "evalbaiting", "days": 10})
+    rows = probe.signals["posts_per_day"]
+    assert [r["day"] for r in rows][-1] == DAY.isoformat() and len(rows) == 10
+    assert rows[-1]["x"] > rows[-4]["x"] > 0 and rows[0]["x"] == 0  # starts on day 5
+    assert "First day with any use: 2026-11-06" in text
+    assert probe.posts_left == 60  # counts read no posts
 
 
-def test_loop_stops_at_max_rounds(conn, blocklist) -> None:
-    history = [tool_call("get_history", term=TERM)]  # free tool: budget never runs out
-    agent = ScriptedAgentLLM(*[history] * 10)
-    _run(conn, blocklist, agent, rounds=3)
-    assert agent.calls == 3
+def test_post_history_says_when_a_term_predates_the_window() -> None:
+    tools, _ = _tools(Env())
+    assert "already in use on" in tools["post_history"].invoke({"term": "lgtm", "days": 3})
 
 
-def test_nothing_read_means_no_conclusion(conn, blocklist) -> None:
-    inv = _run(conn, blocklist, ScriptedAgentLLM("I know this word already."))
-    assert inv is None
-    assert conn.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
+def test_account_history_spots_one_person_and_spam() -> None:
+    env = Env()
+
+    def accounts(term: str) -> dict:
+        tools, probe = _tools(env)  # a fresh budget per term
+        tools["account_history"].invoke({"term": term})
+        assert "tensor_tess" not in str(probe.signals)  # signals are public: no handles
+        return probe.signals["accounts"]
+
+    tess = accounts("absolutely tensored")
+    assert tess["top_account_share"] > 0.3 and tess["distinct_text_share"] < 0.2
+    assert accounts("gptcoin")["new_account_share"] == 1.0
+    real = accounts("context goblin")
+    assert real["accounts"] > 10 and real["new_account_share"] == 0.0
 
 
-def test_example_numbers_out_of_range_are_ignored(conn, blocklist) -> None:
-    agent = ScriptedAgentLLM([tool_call("search_stored_posts", term=TERM, limit=10)])
-    _run(conn, blocklist, agent, conclude=_conclude(numbers=(2, 7, 0)))
-    row = conn.execute("SELECT example_posts FROM investigations").fetchone()
-    assert json.loads(row[0]) == ["x:2"]
+def test_question_history_and_replies_on_x() -> None:
+    env = Env()
+    tools, probe = _tools(env)
+    tools["question_history"].invoke({"term": "evalbaiting"})
+    assert probe.signals["questions_per_day"][-1]["count"] > 0
+    post_id = next(k for k in probe.seen if k.startswith("x:"))
+    text = tools["get_replies"].invoke({"post_id": post_id})
+    assert "replies" in text and probe.posts_left < 60
 
 
-def test_x_replies_are_not_available(conn, blocklist) -> None:
-    agent = ScriptedAgentLLM(
-        [tool_call("search_stored_posts", term=TERM, limit=1)],
-        [tool_call("get_replies", post_id="x:1")],
-    )
-    models = Models(agent=agent, conclude=_conclude(), provider="fake", name="fake")
-    bluesky = BudgetGuard(MockSource("bluesky"), conn, 1000, 0.0)
-    results: list[str] = []
-
-    def on_step(node, update):
-        if node == "tools":
-            results.extend(m.text for m in update["messages"])
-
-    investigate(conn, TERM, DAY, models, bluesky, blocklist, 40, 5, on_step)
-    assert results[-1] == "Replies to X posts are not available yet (no X budget)."
+def test_web_and_reference_lookups_need_no_llm() -> None:
+    env = Env()  # mock lookups are built without any LLM
+    tools, probe = _tools(env)
+    assert "3 pages" in tools["web_search"].invoke({"term": "rizz"})
+    assert tools["web_search"].invoke({"term": "rizz"}) == "No web searches left."
+    assert "40 arXiv papers" in tools["reference_lookup"].invoke({"term": "sparse grafting"})
+    assert "Orca Labs" in tools["reference_lookup"].invoke({"term": "orca-9"})
+    assert probe.signals["reference"]["entries"][0]["label"] == "Orca-9"
 
 
-def test_bluesky_search_saves_posts_and_logs_usage(conn, blocklist) -> None:
-    agent = ScriptedAgentLLM([tool_call("search_bluesky", term=TERM, questions=False)])
-    _run(conn, blocklist, agent)
-    saved = conn.execute("SELECT COUNT(*) FROM posts WHERE community = 'investigator'").fetchone()[
-        0
-    ]
-    assert saved > 0
-    assert db.posts_read(conn, DAY, platform="bluesky", community="investigator") == saved
+# --- the agent ------------------------------------------------------------------------------
 
 
-def test_example_posts_must_pass_the_word_list(conn, blocklist) -> None:
-    conn.execute("UPDATE posts SET text = text || ' badword' WHERE id = '1'")
-    agent = ScriptedAgentLLM([tool_call("search_stored_posts", term=TERM, limit=10)])
-    _run(conn, blocklist, agent)
-    row = conn.execute("SELECT example_posts FROM investigations").fetchone()
-    assert json.loads(row[0]) == ["x:2"]
+def test_verdict_is_saved_with_its_signals() -> None:
+    env = Env()
+    script = [
+        [tool_call("post_history", term="context goblin"),
+         tool_call("account_history", term="context goblin")],  # parallel
+        [_verdict(reason="@tensor_tess aside, it grows")],
+    ]  # fmt: skip
+    verdict, agent, final = _run(env, "context goblin", *script)
+    assert verdict.verdict == "rising" and agent.calls == 2 and final.prompts == []
+    inv = db.latest_investigation(env.conn, "context goblin")
+    assert set(inv["signals"]) == {"posts_per_day", "accounts"}
+    assert "tensor_tess" not in inv["reason"]  # public text names no one
+    assert db.term_row(env.conn, "context goblin")["status"] == "rising"
+    calls = env.conn.execute("SELECT tool FROM agent_tool_calls").fetchall()
+    assert [c[0] for c in calls] == ["post_history", "account_history", "RisingVerdict"]
 
 
-def test_parallel_tool_calls_share_the_db_safely(conn, blocklist) -> None:
-    # The LLM may ask for several tools in one turn; ToolNode runs them in threads.
-    # Regression test: this crashed with "sqlite3.InterfaceError: bad parameter".
-    many = [tool_call("search_bluesky", term=TERM, questions=q) for q in (True, False)] * 4
-    agent = ScriptedAgentLLM(many, many)
-    _run(conn, blocklist, agent)
-    assert conn.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 1
+def test_too_early_comes_back_on_the_day_it_chose() -> None:
+    env = Env()
+    _run(env, "vibe fork", [_verdict(verdict="too_early", recheck_in_days=3)])
+    assert db.term_row(env.conn, "vibe fork")["recheck_on"] == "2026-11-13"
+    assert db.due_rechecks(env.conn, DAY + timedelta(days=2)) == []
+    assert db.due_rechecks(env.conn, DAY + timedelta(days=3)) == ["vibe fork"]
 
 
-def test_stored_search_separates_usage_from_questions(conn, blocklist) -> None:
-    conn.execute(
-        "INSERT INTO posts VALUES ('x', '9', 'dan', 'dan', '2020-01-01',"
-        " 'what does evalbaiting mean??', 't', '2026-11-14', 'c', 'q')"
-    )
-    results: list[str] = []
-
-    def on_step(node, update):
-        if node == "tools":
-            results.extend(m.text for m in update["messages"])
-
-    agent = ScriptedAgentLLM(
-        [tool_call("search_stored_posts", term=TERM, kind="usage")],
-        [tool_call("search_stored_posts", term=TERM, kind="questions")],
-        [tool_call("search_stored_posts", term=TERM, kind="usage")],  # nothing new left
-    )
-    models = Models(agent=agent, conclude=_conclude(), provider="fake", name="fake")
-    bluesky = BudgetGuard(MockSource("bluesky"), conn, 1000, 0.0)
-    investigate(conn, TERM, DAY, models, bluesky, blocklist, 40, 5, on_step)
-    usage, questions, again = results
-    assert usage.startswith("2 new posts") and "what does" not in usage
-    assert questions.startswith("1 new posts") and "what does evalbaiting mean" in questions
-    assert again.startswith("0 new posts")  # already-seen posts aren't returned twice
+def test_an_agent_that_stops_without_answering_is_asked_once() -> None:
+    env = Env()
+    forced = RisingVerdict(verdict="not_rising", kind="jargon", reason="papers", confidence=0.9)
+    verdict, _, final = _run(env, "sparse grafting", "I think it's jargon.",
+                             conclude=lambda _: forced)  # fmt: skip
+    assert verdict.kind == "jargon" and len(final.prompts) == 1
+    assert "I think it's jargon." in final.prompts[0]  # it sees the whole conversation
+    purposes = [r[0] for r in env.conn.execute("SELECT purpose FROM llm_calls")]
+    assert purposes == ["investigator", "investigator_final"]
 
 
-def test_is_question() -> None:
-    from slangking.investigator_tools import is_question
+def test_a_malformed_answer_is_asked_again() -> None:
+    env = Env()
+    forced = RisingVerdict(verdict="rising", kind="new_slang", reason="r", confidence=0.6)
+    verdict, _, final = _run(env, "yapflation", [_verdict(verdict="maybe")],
+                             conclude=lambda _: forced)  # fmt: skip
+    assert verdict == forced and len(final.prompts) == 1
 
-    assert is_question('who started saying "context goblin"??')
-    assert not is_question("I'm a total context goblin")
+
+def test_budget_used_up_goes_straight_to_the_answer() -> None:
+    env = Env(investigator_posts_per_term=5)
+    forced = RisingVerdict(verdict="too_early", kind="other", reason="r", confidence=0.3)
+    script = [[tool_call("account_history", term="yapflation")], [_verdict()]]
+    verdict, agent, _ = _run(env, "yapflation", *script, conclude=lambda _: forced)
+    assert agent.calls == 1 and verdict == forced  # no second agent turn
+
+
+def test_no_answer_leaves_the_status_alone() -> None:
+    env = Env()
+    verdict, _, _ = _run(env, "yapflation", "no idea")
+    assert verdict is None
+    assert db.term_row(env.conn, "yapflation")["status"] == "candidate"
+
+
+def test_public_text_names_no_one() -> None:
+    import re
+
+    from slangking.safety import public_text
+
+    words = re.compile(r"badword")
+    text = "@tensor_tess and lazy_agent4 wrote most; ok"
+    assert public_text(text, {"lazy_agent4"}, words) == "someone and someone wrote most; ok"
+    assert public_text("a badword here", set(), words) == "(hidden: matched the word list)"

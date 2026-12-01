@@ -56,12 +56,13 @@ CREATE INDEX IF NOT EXISTS api_usage_day ON api_usage (day, platform);
 -- Terms that passed the safety filter. Unsafe terms never get a row here.
 CREATE TABLE IF NOT EXISTS terms (
     term          TEXT PRIMARY KEY,
-    status        TEXT NOT NULL,  -- candidate | accepted | watchlist | discarded
+    status        TEXT NOT NULL,  -- candidate | rising | too_early | not_rising | published
     first_seen    TEXT NOT NULL,
     last_seen     TEXT NOT NULL,
-    scout_reason  TEXT NOT NULL,
+    scout_reason  TEXT NOT NULL,  -- the latest, with today's counts
     status_reason TEXT NOT NULL DEFAULT '',
-    status_day    TEXT
+    status_day    TEXT,
+    recheck_on    TEXT            -- too_early: when the Investigator looks again
 );
 
 -- Which posts use which term (only posts that passed the word list).
@@ -84,54 +85,61 @@ CREATE TABLE IF NOT EXISTS safety_checks (
     checked_at  TEXT    NOT NULL
 );
 
--- What the Investigator concluded about a term (one row per investigation).
+-- The Investigator's verdicts: is the term rising slang? (one row per investigation)
 CREATE TABLE IF NOT EXISTS investigations (
+    id          INTEGER PRIMARY KEY,
+    term        TEXT    NOT NULL REFERENCES terms (term),
+    day         TEXT    NOT NULL,
+    verdict     TEXT    NOT NULL,  -- rising | too_early | not_rising
+    kind        TEXT    NOT NULL,  -- new_slang | mainstream | jargon | ...
+    reason      TEXT    NOT NULL,
+    confidence  REAL    NOT NULL,  -- 0..1
+    recheck_on  TEXT,
+    signals     TEXT    NOT NULL,  -- JSON: the numbers its tools measured (no handles)
+    tool_rounds INTEGER NOT NULL,
+    model       TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL
+);
+
+-- The Decoder's answers: what a rising term means (one row per decoding).
+CREATE TABLE IF NOT EXISTS decodings (
     id             INTEGER PRIMARY KEY,
     term           TEXT    NOT NULL REFERENCES terms (term),
     day            TEXT    NOT NULL,
     meaning        TEXT    NOT NULL,
     usage          TEXT    NOT NULL,
+    who_uses_it    TEXT    NOT NULL,
+    other_senses   TEXT    NOT NULL,  -- JSON list
     confidence     REAL    NOT NULL,  -- 0..1
     evidence_note  TEXT    NOT NULL,
     example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id"
-    evidence_posts TEXT    NOT NULL DEFAULT '[]',  -- every post it read (for the Verifier)
+    sources        TEXT    NOT NULL,  -- JSON list of web URLs (only ones a tool returned)
     posts_read     INTEGER NOT NULL,
     tool_rounds    INTEGER NOT NULL,
     model          TEXT    NOT NULL,
     created_at     TEXT    NOT NULL
 );
 
--- One row per Verifier run on a term.
-CREATE TABLE IF NOT EXISTS verifications (
-    id                    INTEGER PRIMARY KEY,
-    term                  TEXT    NOT NULL,
-    day                   TEXT    NOT NULL,
-    mode                  TEXT    NOT NULL,  -- agent | fixed | none
-    verdict               TEXT    NOT NULL,  -- accept | reject | disputed
-    reason                TEXT    NOT NULL,
-    checks                TEXT    NOT NULL,  -- JSON list of checks (name, measured, ...)
-    reinvestigate_request TEXT,
-    tool_calls            INTEGER NOT NULL,
-    api_calls             INTEGER NOT NULL,
-    input_tokens          INTEGER NOT NULL,
-    output_tokens         INTEGER NOT NULL,
-    cost_usd              REAL    NOT NULL,
-    latency_ms            INTEGER NOT NULL,
-    created_at            TEXT    NOT NULL
+-- Every tool call an agent made (what it looked at and what came back). Not public.
+CREATE TABLE IF NOT EXISTS agent_tool_calls (
+    id          INTEGER PRIMARY KEY,
+    agent       TEXT    NOT NULL,  -- investigator | decoder
+    term        TEXT    NOT NULL,
+    day         TEXT    NOT NULL,
+    tool        TEXT    NOT NULL,
+    args        TEXT    NOT NULL,  -- JSON
+    result      TEXT    NOT NULL   -- the start of what the tool returned
 );
 
--- One row per Verifier tool call: which tool, why, what it measured, what it cost.
-CREATE TABLE IF NOT EXISTS verifier_tool_calls (
-    id               INTEGER PRIMARY KEY,
-    verification_id  INTEGER NOT NULL REFERENCES verifications (id),
-    tool             TEXT    NOT NULL,
-    why              TEXT    NOT NULL,
-    measured         TEXT    NOT NULL,
-    effect           TEXT    NOT NULL,
-    api_calls        INTEGER NOT NULL,
-    input_tokens     INTEGER NOT NULL,
-    output_tokens    INTEGER NOT NULL,
-    latency_ms       INTEGER NOT NULL
+-- The published word lists: one row per term per day it is published, with a snapshot of
+-- everything we know (what the website shows). Later the Lifecycle Manager adds to these.
+CREATE TABLE IF NOT EXISTS publications (
+    id          INTEGER PRIMARY KEY,
+    day         TEXT    NOT NULL,
+    term        TEXT    NOT NULL,
+    snapshot    TEXT    NOT NULL,  -- JSON, public: passed the word list, no handles
+    created_at  TEXT    NOT NULL,
+    UNIQUE (day, term)
 );
 
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
@@ -151,8 +159,8 @@ def connect(path: Path | str) -> sqlite3.Connection:
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     # LangGraph's ToolNode runs tools in worker threads. check_same_thread=False lets
-    # those threads use this connection, but only one at a time: the Investigator's tools
-    # take a lock (see investigator_tools.py). Python's sqlite3 connection is not safe for
+    # those threads use this connection, but only one at a time: the agents' tools
+    # share one lock (see agent_loop.py). Python's sqlite3 connection is not safe for
     # truly simultaneous use, even when the SQLite library itself is thread-safe.
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["model"]
@@ -285,11 +293,15 @@ def llm_usage_since(conn: sqlite3.Connection, after_id: int) -> list[sqlite3.Row
     ).fetchall()
 
 
+AGENT_COMMUNITIES = ("investigator", "decoder")  # posts the agents fetched, not the sample
+
+
 def posts_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """The day's collected sample (what the Scout reads): not posts the agents fetched."""
     rows = conn.execute(
         "SELECT platform, id, author_handle, text FROM posts WHERE collected_on = ?"
-        " ORDER BY platform, id",
-        (day.isoformat(),),
+        " AND community NOT IN (?, ?) ORDER BY platform, id",
+        (day.isoformat(), *AGENT_COMMUNITIES),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -322,31 +334,24 @@ def log_safety_check(
 def save_candidate(
     conn: sqlite3.Connection, term: str, reason: str, day: date, posts: list[dict]
 ) -> None:
-    """Insert a new candidate or refresh a known one, then link its example posts."""
+    """Insert a new candidate or refresh a known one (last seen, today's Scout reason),
+    then link its posts. A known term keeps its status."""
     conn.execute(
         "INSERT INTO terms (term, status, first_seen, last_seen, scout_reason)"
         " VALUES (?, 'candidate', ?, ?, ?)"
-        " ON CONFLICT (term) DO UPDATE SET last_seen = excluded.last_seen",
+        " ON CONFLICT (term) DO UPDATE SET last_seen = excluded.last_seen,"
+        " scout_reason = excluded.scout_reason",
         (term, day.isoformat(), day.isoformat(), reason),
     )
-    conn.executemany(
-        "INSERT INTO term_posts (term, platform, post_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-        [(term, p["platform"], p["id"]) for p in posts],
-    )
-    conn.commit()
+    link_posts(conn, term, posts)
 
 
 def candidates_seen_on(conn: sqlite3.Connection, day: date) -> list[sqlite3.Row]:
-    """Candidates seen on `day`, with distinct authors and one example post."""
+    """Candidates seen on `day` with their status and the Scout's reason."""
     return conn.execute(
-        "SELECT t.term, t.first_seen, t.scout_reason,"
-        " COUNT(DISTINCT p.author_handle) AS authors, MIN(p.text) AS example"
-        " FROM terms t"
-        " JOIN term_posts tp ON tp.term = t.term"
-        " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
-        " WHERE t.last_seen = ? AND p.collected_on = ?"
-        " GROUP BY t.term ORDER BY authors DESC",
-        (day.isoformat(), day.isoformat()),
+        "SELECT term, first_seen, status, scout_reason FROM terms WHERE last_seen = ?"
+        " ORDER BY term",
+        (day.isoformat(),),
     ).fetchall()
 
 
@@ -375,157 +380,173 @@ def _escape_like(s: str) -> str:
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def term_history(conn: sqlite3.Connection, term: str) -> dict | None:
-    """What we already know about a term, or None if it isn't in `terms`."""
-    row = conn.execute(
-        "SELECT t.first_seen, t.last_seen, COUNT(DISTINCT p.collected_on) AS days,"
-        " COUNT(DISTINCT p.author_handle) AS authors, COUNT(p.id) AS posts"
-        " FROM terms t"
-        " LEFT JOIN term_posts tp ON tp.term = t.term"
-        " LEFT JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
-        " WHERE t.term = ? GROUP BY t.term",
-        (term,),
-    ).fetchone()
-    if row is None:
-        return None
-    history = dict(row)
-    last = conn.execute(
-        "SELECT day, meaning, confidence FROM investigations WHERE term = ?"
-        " ORDER BY id DESC LIMIT 1",
-        (term,),
-    ).fetchone()
-    history["last_investigation"] = dict(last) if last else None
-    return history
+def term_row(conn: sqlite3.Connection, term: str) -> dict | None:
+    row = conn.execute("SELECT * FROM terms WHERE term = ?", (term,)).fetchone()
+    return dict(row) if row else None
 
 
-def investigated_terms(conn: sqlite3.Connection) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT DISTINCT term FROM investigations")}
+def scout_days(conn: sqlite3.Connection, term: str) -> int:
+    """On how many days the Scout found the term in our daily sample."""
+    return conn.execute(
+        "SELECT COUNT(DISTINCT p.collected_on) FROM term_posts tp"
+        " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
+        " WHERE tp.term = ? AND p.community NOT IN (?, ?)",
+        (term, *AGENT_COMMUNITIES),
+    ).fetchone()[0]
 
 
-def save_investigation(
+def set_status(
     conn: sqlite3.Connection,
     term: str,
+    status: str,
+    reason: str,
     day: date,
-    meaning: str,
-    usage: str,
-    confidence: float,
-    evidence_note: str,
-    example_keys: list[str],
-    evidence_keys: list[str],
-    posts_read: int,
-    tool_rounds: int,
-    model: str,
-    created_at: str,
+    recheck_on: date | None = None,
 ) -> None:
     conn.execute(
-        "INSERT INTO investigations (term, day, meaning, usage, confidence, evidence_note,"
-        " example_posts, evidence_posts, posts_read, tool_rounds, model, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            term,
-            day.isoformat(),
-            meaning,
-            usage,
-            confidence,
-            evidence_note,
-            json.dumps(example_keys),
-            json.dumps(evidence_keys),
-            posts_read,
-            tool_rounds,
-            model,
-            created_at,
-        ),
+        "UPDATE terms SET status = ?, status_reason = ?, status_day = ?, recheck_on = ?"
+        " WHERE term = ?",
+        (status, reason, day.isoformat(), recheck_on.isoformat() if recheck_on else None, term),
     )
     conn.commit()
 
 
-def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
-    """Investigations made on `day`, with their example post texts."""
+def terms_with_status(conn: sqlite3.Connection, status: str) -> list[str]:
+    rows = conn.execute("SELECT term FROM terms WHERE status = ? ORDER BY term", (status,))
+    return [r[0] for r in rows]
+
+
+def due_rechecks(conn: sqlite3.Connection, day: date) -> list[str]:
+    """too_early terms whose recheck day has come."""
     rows = conn.execute(
-        "SELECT * FROM investigations WHERE day = ? ORDER BY confidence DESC", (day.isoformat(),)
-    ).fetchall()
-    out = []
-    for r in rows:
-        item = dict(r)
-        item["examples"] = _texts(conn, json.loads(item["example_posts"]))
-        out.append(item)
-    return out
-
-
-def save_verification(conn: sqlite3.Connection, tool_calls_log: list[dict], **row) -> int:
-    """Store one Verifier run and its tool calls. Returns the verification id."""
-    cur = conn.execute(
-        "INSERT INTO verifications (term, day, mode, verdict, reason, checks,"
-        " reinvestigate_request, tool_calls, api_calls, input_tokens, output_tokens, cost_usd,"
-        " latency_ms, created_at) VALUES (:term, :day, :mode, :verdict, :reason, :checks,"
-        " :reinvestigate_request, :tool_calls, :api_calls, :input_tokens, :output_tokens,"
-        " :cost_usd, :latency_ms, :created_at)",
-        {**row, "day": row["day"].isoformat(), "checks": json.dumps(row["checks"])},
+        "SELECT term FROM terms WHERE status = 'too_early' AND recheck_on <= ? ORDER BY recheck_on",
+        (day.isoformat(),),
     )
-    vid = cur.lastrowid
-    conn.executemany(
-        "INSERT INTO verifier_tool_calls (verification_id, tool, why, measured, effect,"
-        " api_calls, input_tokens, output_tokens, latency_ms) VALUES (:vid, :tool, :why,"
-        " :measured, :effect, :api_calls, :input_tokens, :output_tokens, :latency_ms)",
-        [{**c, "vid": vid, "measured": str(c["measured"])} for c in tool_calls_log],
-    )
-    conn.commit()
-    return vid
-
-
-def latest_verifications(conn: sqlite3.Connection) -> dict[str, dict]:
-    """term -> its most recent Verifier run (checks parsed)."""
-    rows = conn.execute(
-        "SELECT * FROM verifications v WHERE id = (SELECT MAX(id) FROM verifications"
-        " WHERE term = v.term)"
-    ).fetchall()
-    out = {}
-    for r in rows:
-        item = dict(r)
-        item["checks"] = json.loads(item["checks"])
-        out[r["term"]] = item
-    return out
-
-
-def tool_calls_for(conn: sqlite3.Connection, verification_id: int) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM verifier_tool_calls WHERE verification_id = ? ORDER BY id",
-        (verification_id,),
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def latest_reports(conn: sqlite3.Connection) -> dict[str, dict]:
-    """term -> its latest investigation as a Verifier report (meaning, evidence, examples)."""
-    out = {}
-    for term, inv in _latest_investigations(conn).items():
-        out[term] = {
-            "meaning": inv["meaning"],
-            "confidence": inv["confidence"],
-            "evidence": json.loads(inv["evidence_posts"]),
-            "examples": _texts(conn, json.loads(inv["example_posts"])),
-        }
-    return out
-
-
-def set_status(conn: sqlite3.Connection, term: str, status: str, reason: str, day: date) -> None:
-    conn.execute(
-        "UPDATE terms SET status = ?, status_reason = ?, status_day = ? WHERE term = ?",
-        (status, reason, day.isoformat(), term),
-    )
-    conn.commit()
-
-
-def terms_with_status(conn: sqlite3.Connection, status: str) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT term FROM terms WHERE status = ?", (status,))}
+    return [r[0] for r in rows]
 
 
 def remove_term(conn: sqlite3.Connection, term: str) -> None:
     """Take an unsafe term out of every public table (it stays only in safety_checks)."""
-    conn.execute("DELETE FROM term_posts WHERE term = ?", (term,))
-    conn.execute("DELETE FROM investigations WHERE term = ?", (term,))
-    conn.execute("DELETE FROM terms WHERE term = ?", (term,))
+    for table in ("term_posts", "investigations", "decodings", "publications", "terms"):
+        conn.execute(f"DELETE FROM {table} WHERE term = ?", (term,))  # noqa: S608 (fixed names)
     conn.commit()
+
+
+# --- Agents -------------------------------------------------------------------------------
+
+
+def save_investigation(conn: sqlite3.Connection, **row) -> None:
+    row = {**row, "day": row["day"].isoformat(), "signals": json.dumps(row["signals"])}
+    row["recheck_on"] = row["recheck_on"].isoformat() if row["recheck_on"] else None
+    conn.execute(
+        "INSERT INTO investigations (term, day, verdict, kind, reason, confidence, recheck_on,"
+        " signals, tool_rounds, model, created_at) VALUES (:term, :day, :verdict, :kind,"
+        " :reason, :confidence, :recheck_on, :signals, :tool_rounds, :model, :created_at)",
+        row,
+    )
+    conn.commit()
+
+
+def latest_investigation(conn: sqlite3.Connection, term: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM investigations WHERE term = ? ORDER BY id DESC LIMIT 1", (term,)
+    ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "signals": json.loads(row["signals"])}
+
+
+def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM investigations WHERE day = ? ORDER BY verdict, term", (day.isoformat(),)
+    ).fetchall()
+    return [{**dict(r), "signals": json.loads(r["signals"])} for r in rows]
+
+
+def save_decoding(conn: sqlite3.Connection, **row) -> None:
+    row = {**row, "day": row["day"].isoformat()}
+    for key in ("other_senses", "example_posts", "sources"):
+        row[key] = json.dumps(row[key])
+    conn.execute(
+        "INSERT INTO decodings (term, day, meaning, usage, who_uses_it, other_senses,"
+        " confidence, evidence_note, example_posts, sources, posts_read, tool_rounds, model,"
+        " created_at) VALUES (:term, :day, :meaning, :usage, :who_uses_it, :other_senses,"
+        " :confidence, :evidence_note, :example_posts, :sources, :posts_read, :tool_rounds,"
+        " :model, :created_at)",
+        row,
+    )
+    conn.commit()
+
+
+def latest_decoding(conn: sqlite3.Connection, term: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM decodings WHERE term = ? ORDER BY id DESC LIMIT 1", (term,)
+    ).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    for key in ("other_senses", "example_posts", "sources"):
+        item[key] = json.loads(item[key])
+    item["examples"] = post_texts(conn, item["example_posts"])
+    return item
+
+
+def save_tool_calls(
+    conn: sqlite3.Connection, agent: str, term: str, day: date, calls: list[dict]
+) -> None:
+    conn.executemany(
+        "INSERT INTO agent_tool_calls (agent, term, day, tool, args, result)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (agent, term, day.isoformat(), c["tool"], json.dumps(c["args"]), c["result"])
+            for c in calls
+        ],
+    )
+    conn.commit()
+
+
+# --- Publications (what the website shows) ----------------------------------------------------
+
+
+def save_publication(conn: sqlite3.Connection, day: date, term: str, snapshot: dict) -> None:
+    conn.execute(
+        "INSERT INTO publications (day, term, snapshot, created_at) VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (day, term) DO UPDATE SET snapshot = excluded.snapshot",
+        (day.isoformat(), term, json.dumps(snapshot), datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+
+
+def published(conn: sqlite3.Connection) -> list[dict]:
+    """The latest snapshot of every published term, newest publication first."""
+    rows = conn.execute(
+        "SELECT day, term, snapshot FROM publications p"
+        " WHERE id = (SELECT MAX(id) FROM publications WHERE term = p.term)"
+        " ORDER BY day DESC, term"
+    ).fetchall()
+    return [{**json.loads(r["snapshot"]), "published_on": r["day"]} for r in rows]
+
+
+def published_on(conn: sqlite3.Connection, day: date) -> list[dict]:
+    rows = conn.execute(
+        "SELECT term, snapshot FROM publications WHERE day = ? ORDER BY term", (day.isoformat(),)
+    ).fetchall()
+    return [{**json.loads(r["snapshot"]), "published_on": day.isoformat()} for r in rows]
+
+
+def judged_terms(conn: sqlite3.Connection) -> list[dict]:
+    """Terms the Investigator judged not_rising or too_early, with its latest reason."""
+    rows = conn.execute(
+        "SELECT t.term, t.status, t.first_seen, t.recheck_on, i.day, i.kind, i.reason,"
+        " i.confidence FROM terms t JOIN investigations i ON i.term = t.term"
+        " WHERE t.status IN ('not_rising', 'too_early')"
+        " AND i.id = (SELECT MAX(id) FROM investigations WHERE term = t.term)"
+        " ORDER BY i.day DESC, t.term"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --- Lookups cache --------------------------------------------------------------------------
 
 
 def cached_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, max_age_days: int):
@@ -548,122 +569,7 @@ def save_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, resu
     conn.commit()
 
 
-def term_author_stats(conn: sqlite3.Connection, term: str, until: date) -> list[dict]:
-    """Every stored post containing `term` up to `until`, with author account age.
-
-    For the Skeptic's plain-code stats; handles stay inside the database layer's callers
-    and are never returned to the LLM or the API.
-    """
-    rows = conn.execute(
-        "SELECT platform, id, author_handle, author_created_at, created_at, text, collected_on,"
-        " query FROM posts"
-        " WHERE LOWER(text) LIKE ? ESCAPE '\\' AND collected_on <= ?",
-        ("%" + _escape_like(term.lower()) + "%", until.isoformat()),
-    ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def posts_per_day(conn: sqlite3.Connection, since: date, until: date) -> dict[str, int]:
-    """How many posts we collected per day (the size of our daily sample)."""
-    rows = conn.execute(
-        "SELECT collected_on, COUNT(*) FROM posts WHERE collected_on BETWEEN ? AND ?"
-        " AND community != 'investigator' GROUP BY collected_on",
-        (since.isoformat(), until.isoformat()),
-    ).fetchall()
-    return {r[0]: r[1] for r in rows}
-
-
-# --- Read-only queries for the web API. Only safe data: terms that passed the safety
-# --- filter, their investigations, and example posts that passed the word list.
-# --- Never author handles (we return counts, not who).
-
-_TERM_STATS = (
-    "SELECT t.term, t.first_seen, t.last_seen, t.status, t.status_reason,"
-    " COUNT(DISTINCT p.collected_on) AS days_seen,"
-    " COUNT(DISTINCT p.author_handle) AS accounts"
-    " FROM terms t"
-    " LEFT JOIN term_posts tp ON tp.term = t.term"
-    " LEFT JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
-)
-
-
-def term_summaries(conn: sqlite3.Connection) -> list[dict]:
-    """Every candidate term with its stats and latest investigation (if any)."""
-    rows = conn.execute(_TERM_STATS + " GROUP BY t.term").fetchall()
-    latest = _latest_investigations(conn)
-    out = []
-    for r in rows:
-        item = _with_investigation(conn, dict(r), latest.get(r["term"]))
-        item["example"] = item.pop("examples")[0] if item["examples"] else None
-        out.append(item)
-    out.sort(key=lambda t: (t["last_seen"], t["accounts"]), reverse=True)
-    return out
-
-
-def term_detail(conn: sqlite3.Connection, term: str, max_examples: int = 5) -> dict | None:
-    row = conn.execute(_TERM_STATS + " WHERE t.term = ? GROUP BY t.term", (term,)).fetchone()
-    if row is None:
-        return None
-    item = _with_investigation(conn, dict(row), _latest_investigations(conn).get(term))
-    verification = latest_verifications(conn).get(term)
-    item["checks"] = verification["checks"] if verification else []
-    item["verifier_mode"] = verification["mode"] if verification else None
-    # Top up the investigation's examples with other linked posts, all distinct texts.
-    more = conn.execute(
-        "SELECT DISTINCT p.text FROM term_posts tp"
-        " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
-        " WHERE tp.term = ? ORDER BY p.collected_on DESC LIMIT 50",
-        (term,),
-    ).fetchall()
-    for r in more:
-        if len(item["examples"]) >= max_examples:
-            break
-        if r["text"] not in item["examples"]:
-            item["examples"].append(r["text"])
-    item["posts_per_day"] = [
-        {"day": r["day"], "posts": r["posts"]}
-        for r in conn.execute(
-            "SELECT p.collected_on AS day, COUNT(*) AS posts FROM term_posts tp"
-            " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id"
-            " WHERE tp.term = ? GROUP BY p.collected_on ORDER BY p.collected_on",
-            (term,),
-        )
-    ]
-    return item
-
-
-def term_stats(conn: sqlite3.Connection, term: str) -> dict:
-    """Days seen and distinct accounts among the term's linked posts."""
-    row = conn.execute(_TERM_STATS + " WHERE t.term = ? GROUP BY t.term", (term,)).fetchone()
-    return dict(row) if row else {"days_seen": 0, "accounts": 0}
-
-
-def _latest_investigations(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
-    rows = conn.execute(
-        "SELECT * FROM investigations i"
-        " WHERE id = (SELECT MAX(id) FROM investigations WHERE term = i.term)"
-    ).fetchall()
-    return {r["term"]: r for r in rows}
-
-
-def _with_investigation(conn, item: dict, inv: sqlite3.Row | None) -> dict:
-    """Add the investigation's fields (or None if the term isn't investigated yet)."""
-    item["meaning"] = inv["meaning"] if inv else None
-    item["usage"] = inv["usage"] if inv else None
-    item["confidence"] = inv["confidence"] if inv else None
-    item["evidence_note"] = inv["evidence_note"] if inv else None
-    item["examples"] = _texts(conn, json.loads(inv["example_posts"])) if inv else []
-    if not item["examples"]:  # not investigated: fall back to one linked post
-        row = conn.execute(
-            "SELECT MIN(p.text) FROM term_posts tp"
-            " JOIN posts p ON p.platform = tp.platform AND p.id = tp.post_id WHERE tp.term = ?",
-            (item["term"],),
-        ).fetchone()
-        item["examples"] = [row[0]] if row[0] else []
-    return item
-
-
-def _texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
+def post_texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
     """Post texts for "platform:id" keys, skipping missing posts and repeated texts."""
     texts: list[str] = []
     for key in keys:

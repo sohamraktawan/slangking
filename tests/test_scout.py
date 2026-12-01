@@ -34,7 +34,9 @@ def _finds(*terms: str):
         for term in terms:
             nums = [int(n) for n, text in lines if term in text.lower()]
             if nums:
-                found.append(ScoutTerm(term=term.title(), why="new", post_numbers=nums))
+                found.append(
+                    ScoutTerm(term=term.title(), signals=["unusual"], why="new", post_numbers=nums)
+                )
         return ScoutOutput(terms=found)
 
     return answer
@@ -42,6 +44,7 @@ def _finds(*terms: str):
 
 def test_normalize() -> None:
     assert normalize('  "Context  Goblin" ') == "context goblin"
+    assert normalize("$GPTCOIN") == "gptcoin"
 
 
 def test_identical_texts_are_sent_once_but_all_posts_count() -> None:
@@ -64,13 +67,17 @@ def test_posts_are_batched() -> None:
 
 def test_hallucinated_term_is_dropped() -> None:
     conn = _conn_with([_post(1, "evals are the real moat")])
-    made_up = ScoutOutput(terms=[ScoutTerm(term="vibe fork", why="?", post_numbers=[1])])
+    made_up = ScoutOutput(
+        terms=[ScoutTerm(term="vibe fork", signals=[], why="?", post_numbers=[1])]
+    )
     assert run_scout(conn, FakeLLM(lambda _: made_up), MODEL, DAY, 150, 30) == []
 
 
 def test_out_of_range_post_numbers_are_ignored() -> None:
     conn = _conn_with([_post(1, "a true context goblin")])
-    answer = ScoutOutput(terms=[ScoutTerm(term="context goblin", why="x", post_numbers=[0, 1, 99])])
+    answer = ScoutOutput(
+        terms=[ScoutTerm(term="context goblin", signals=[], why="x", post_numbers=[0, 1, 99])]
+    )
     [c] = run_scout(conn, FakeLLM(lambda _: answer), MODEL, DAY, 150, 30)
     assert len(c.posts) == 1
 
@@ -110,4 +117,30 @@ def test_variants_on_one_day_merge_under_the_longer_name() -> None:
     conn = _conn_with(posts)
     llm = FakeLLM(_finds("drip", "agent drip"))
     [c] = run_scout(conn, llm, MODEL, DAY, 150, 30)
-    assert c.term == "agent drip" and c.authors == 2
+    assert c.term == "agent drip" and c.authors == 1  # counts posts containing its own name
+
+
+def test_reason_counts_come_from_code_not_the_llm() -> None:
+    posts = [
+        _post(1, "big context goblin energy", "a"),
+        _post(2, "what does context goblin mean", "b"),
+        _post(3, "context goblins everywhere", "c"),  # not cited by the LLM, still counted
+        _post(4, "evals are the real moat", "a"),
+    ]
+    conn = _conn_with(posts)
+    answer = ScoutOutput(
+        terms=[ScoutTerm(term="context goblin", signals=["unknown", "asked_about"],
+                         why="new compound word", post_numbers=[1])]
+    )  # fmt: skip
+    [c] = run_scout(conn, FakeLLM(lambda _: answer), MODEL, DAY, 150, 30)
+    assert c.reason == (
+        "seen in 3 posts by 3 accounts today, 1 asking what it means. "
+        "asked_about, unknown: new compound word"
+    )
+
+
+def test_acronyms_and_products_are_kept() -> None:
+    conn = _conn_with([_post(1, "LGTM, merging", "a"), _post(2, "Quillmesh is neat", "b"),
+                       _post(3, "someone said hi", "c")])  # fmt: skip
+    found = run_scout(conn, FakeLLM(_finds("lgtm", "quillmesh", "moe")), MODEL, DAY, 150, 30)
+    assert {c.term for c in found} == {"lgtm", "quillmesh"}  # "moe" isn't in "someone"

@@ -7,7 +7,8 @@ The headline metric is **lead time**: how many days before a term goes mainstrea
 flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md). How the code is built:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-**Status:** Stage 5, part 1 (Verifier agent). Runs on generated mock posts until X keys are set up.
+**Status:** Stage 5: Investigator (is it rising?) + Decoder (what does it mean?) + a
+website of published words. Runs on generated mock data until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
 ## Setup
@@ -34,9 +35,11 @@ Every source call goes through `BudgetGuard` (`src/slangking/budget.py`), which 
 daily caps and logs each call to the `api_usage` table. Running `collect` twice on one day
 reads nothing extra.
 
-**Mock mode** (`USE_MOCK_SOURCES=true`, the default) generates deterministic fake posts in
-`data/slangking.mock.db`: invented slang that rises day by day, one term that fizzles, and
-decoys (a typo, a brand name, one person's catchphrase, a bot campaign, a mainstream word).
+**Mock mode** (`USE_MOCK_SOURCES=true`, the default) generates deterministic fake data in
+`data/slangking.mock.db` with plain code (no LLM): posts, daily counts, replies, account
+bios and web pages. Invented slang rises day by day, one term fizzles, one has two
+meanings, and there are traps (a typo, a product, a model codename, paper jargon, one
+person's catchphrase, a bot campaign, a mainstream word, established acronyms).
 See `src/slangking/sources/mock.py`. Build a month of history:
 
 ```bash
@@ -52,53 +55,40 @@ for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 ## The daily pipeline
 
 ```bash
-uv run slangking daily --date 2026-11-10       # collect -> scout -> safety (LangGraph)
-uv run slangking candidates --date 2026-11-10  # the clean candidate list for that day
+uv run slangking daily --date 2026-11-10       # the whole graph for one day
+uv run slangking candidates --date 2026-11-10  # candidates, status, the Scout's reason
+uv run slangking investigations --date 2026-11-10   # the Investigator's verdicts
+uv run slangking published --date 2026-11-10   # the published word list
+uv run slangking investigate "context goblin" --date 2026-11-10  # one term, traced
+uv run slangking decode "ghost prompt" --date 2026-11-10         # one term, traced
 uv run slangking scout-eval --date 2026-11-10  # mock only: planted terms found by the Scout
-uv run slangking investigations --date 2026-11-10       # meanings, confidence, examples
-uv run slangking investigate "context goblin" --date 2026-11-10  # one term, step-by-step trace
-uv run slangking verify "yapflation" --date 2026-11-05  # investigate + verify one term, traced
-uv run slangking lookup web rizz --meaning "charm" --live # one real lookup (web is paid)
+uv run slangking lookup web rizz --live        # one real lookup (web search is paid)
 ```
 
 ```
-START -> collect -> scout -> safety -> review -> END      (src/slangking/graph.py)
+START -> collect -> scout -> safety -> investigate -> decode -> publish -> END   (graph.py)
 ```
 
 - **collect** (plain code): see above.
-- **scout** (one LLM step, not an agent): removes duplicate texts, sends posts to the LLM in
-  numbered batches, gets structured output (Pydantic), and keeps a term only if it really
-  appears in the posts it cites.
-- **safety** (word list + one LLM call per day): drops sexual content, slurs and hate terms.
-  Unsafe terms never reach the `terms` table, and example posts that match the word list
-  are never linked. Every decision is stored in `safety_checks` (future training data for a
-  fine-tuned safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
+- **scout** (one LLM step, not an agent): lists every possible candidate (unusual, unknown,
+  repeated or asked-about words; acronyms and product names too). Its reason starts with
+  counts made by code: "seen in 14 posts by 11 accounts today, 3 asking what it means".
+- **safety** (word list + one LLM call per day): drops sexual content, slurs and hate
+  terms. Every decision is stored in `safety_checks` (future training data for a fine-tuned
+  safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
+- **investigate** (agent): *is it rising slang?* Tools measure the word's history on X and
+  Bluesky (posts per day, accounts per day and new ones joining, one-person and spam
+  patterns, people asking what it means), replies, the web and Wikipedia/arXiv. No
+  hard-coded thresholds: the agent decides **rising**, **too_early** (and when to look
+  again) or **not_rising** (and what it is instead).
+- **decode** (agent): *what does it mean?* Reads posts, replies, the bios of people who use
+  it and the web; gives meaning, usage, who uses it, other meanings and a confidence.
+- **publish** (plain code): word-list check on everything public, then a snapshot of all
+  the context in the day's published list.
 
-- **review** (two agents, `src/slangking/pipeline.py`): for each candidate that passes the
-  evidence gate, **investigate → verify → route**. The **Investigator** works out the
-  meaning. The **Verifier** checks the claim with a clean context (only the final report and
-  the evidence post IDs): first two plain-code checks that end it at once if they fail
-  (word-list moderation; top-3 accounts writing more than 60% of uses), then tools it
-  chooses itself, in parallel where possible: web search (explainer pages for *this*
-  meaning), Wikipedia/Wikidata (a product, company, person or model name?), arXiv (jargon?),
-  fresh posts the Investigator never saw, and a meaning-fit judge. Every check is computed
-  by code with a measured value, threshold and evidence; any fatal check means reject.
-  Outcome: **accept** → `accepted` (next: scoring), **reject** → `discarded` with the reason,
-  **disputed** → `watchlist`. The Verifier may ask for one targeted re-check, which the
-  Investigator does in its own earlier conversation.
-
-```
-START -> investigate -> verify -> accepted / discarded / watchlist
-              ^            |
-              +-- reinvestigate_request (max 1)
-```
-
-- `VERIFIER_MODE=agent|fixed|none` compares the Verifier choosing its tools, all tools in a
-  fixed order, and no Verifier. `VERIFIER_LOOKUPS=mock|live` switches web, Wikipedia and
-  arXiv between mock data and the real services (cached for 7 days).
-
-Every LLM call's tokens are logged to `llm_calls`. Haiku runs at `effort: low` and with
-`json_schema` structured output, the cheaper of the two methods in our test.
+Both agents run one hand-built LangGraph loop (`agent_loop.py`) and give their final answer
+as a tool call, so no extra LLM call is needed. Every LLM call's tokens are logged to
+`llm_calls`, every tool call to `agent_tool_calls`.
 
 The word list in `config/blocklist.txt` is the English list from
 [LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
@@ -110,18 +100,16 @@ The word list in `config/blocklist.txt` is the English list from
 uv run slangking serve            # http://localhost:8000, API docs at /docs
 ```
 
-A FastAPI app (`src/slangking/api.py`) with a read-only JSON API and one static page
-(`src/slangking/web/index.html`, plain HTML + JS):
-
 | Endpoint | Returns |
 |---|---|
-| `GET /api/terms` | every candidate: meaning, confidence, days seen, accounts, one example |
-| `GET /api/terms/{term}` | detail: usage, evidence note, examples, posts per day |
-| `GET /api/health` | `{"ok": true, "terms": N, "mock": true}` |
+| `GET /api/terms` | published terms: meaning, confidence, other meanings, one example |
+| `GET /api/terms/{term}` | everything collected: usage, who uses it, examples, the Investigator's verdict, posts / questions per day, account spread, web pages |
+| `GET /api/judged` | terms judged not rising or too early, with the reason (behind a toggle) |
+| `GET /api/health` | `{"ok": true, "published": N, "mock": true}` |
 
-The API opens SQLite read-only, exposes only terms that passed the safety filter, and
-never returns author handles (counts only). The page inserts all text with `textContent`,
-so post text can never run as code. Candidates are not ranked yet (Stage 5).
+The API opens SQLite read-only and serves only published snapshots (which passed the word
+list) and the judged list. No author handles anywhere. The page inserts all text with
+`textContent`, so post text can never run as code.
 
 ## Switching models
 
@@ -161,17 +149,15 @@ src/slangking/
 ├── scout.py        # Scout: finds candidate terms (one LLM step)
 ├── safety.py       # word list + LLM safety check
 ├── agent_loop.py          # the hand-built LangGraph agent loop both agents use
-├── investigator.py        # Investigator agent
-├── investigator_tools.py  # its tools + per-term evidence/budget tracker
-├── verifier.py            # Verifier agent (agent / fixed / none modes, code rules)
-├── verifier_checks.py     # its mandatory checks (moderation, concentration)
-├── verifier_tools.py      # its tool registry, budget, grounding, logging
-├── pipeline.py            # investigate -> verify -> route (a graph of two agents)
+├── investigator.py        # Investigator agent: is it rising?
+├── investigator_tools.py  # its tools: history, accounts, questions, replies, web, reference
+├── decoder.py             # Decoder agent: what does it mean?
+├── decoder_tools.py       # its tools: posts, replies, accounts, web
+├── publish.py             # publish: word-list check + daily snapshot
 ├── lookups.py             # web search, Wikipedia/Wikidata, arXiv: mock + live, cached
 ├── graph.py        # the daily LangGraph graph
 ├── api.py          # FastAPI: read-only JSON API + serves the page
 ├── web/index.html  # the web page (plain HTML + JS)
-└── cli.py          # init-db, ping, collect, usage, daily, candidates,
-                    #   scout-eval, investigate, investigations, verify,
-                    #   lookup, serve
+└── cli.py          # init-db, ping, collect, usage, daily, candidates, scout-eval,
+                    #   investigate, decode, investigations, published, lookup, serve
 ```

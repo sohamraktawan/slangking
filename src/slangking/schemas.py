@@ -8,10 +8,16 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+ScoutSignal = Literal["unusual", "unknown", "repeated", "asked_about"]
+
 
 class ScoutTerm(BaseModel):
     term: str = Field(description="The term exactly as it appears in the posts.")
-    why: str = Field(description="One short sentence: why this looks like new slang.")
+    signals: list[ScoutSignal] = Field(
+        description="Why it stands out: unusual (odd word or use), unknown (you don't know"
+        " it), repeated (in several posts), asked_about (people ask what it means)."
+    )
+    why: str = Field(description="One short sentence: what makes it a candidate.")
     post_numbers: list[int] = Field(description="Numbers of the posts that use the term.")
 
 
@@ -30,78 +36,52 @@ class SafetyOutput(BaseModel):
     verdicts: list[SafetyVerdict]
 
 
-class Investigation(BaseModel):
-    meaning: str = Field(description="What the term means, in one or two plain sentences.")
-    usage: str = Field(
-        description="How it is used: part of speech, tone, who uses it. One sentence."
+class RisingVerdict(BaseModel):
+    """The Investigator's answer: is this a rising slang term?"""
+
+    verdict: Literal["rising", "too_early", "not_rising"] = Field(
+        description="rising: new slang that is spreading. too_early: maybe, but too little"
+        " history to tell yet. not_rising: not rising slang (see kind)."
     )
-    example_numbers: list[int] = Field(
-        description="Numbers of the 2-3 posts that best show the meaning."
+    kind: Literal[
+        "new_slang", "new_meaning", "established_word", "mainstream", "product_or_name",
+        "jargon", "one_group", "spam", "typo", "other",
+    ] = Field(description="What the term is.")  # fmt: skip
+    reason: str = Field(description="2-3 sentences naming the numbers your verdict rests on.")
+    confidence: float = Field(ge=0, le=1, description="0-1: how sure you are.")
+    recheck_in_days: int = Field(
+        default=0, ge=0, le=14, description="For too_early: when to look again (1-14 days)."
+    )
+
+
+class Decoding(BaseModel):
+    """The Decoder's answer: what the term means."""
+
+    meaning: str = Field(description="What the term means, in one or two plain sentences.")
+    usage: str = Field(description="How it is used: part of speech and tone. One sentence.")
+    who_uses_it: str = Field(
+        description="What kind of people use it, from their bios, as a group (e.g. 'ML"
+        " engineers'). Never a name or @handle."
+    )
+    other_senses: list[str] = Field(
+        default=[], description="Other meanings people use it with, if posts disagree."
+    )
+    example_ids: list[str] = Field(
+        description="Ids (like 'x:abc123') of the 2-3 posts that best show the meaning."
     )
     confidence: float = Field(
-        ge=0,
-        le=1,
-        description="0-1: how sure you are, given how clear and consistent the evidence is.",
+        ge=0, le=1, description="0-1: how clear and consistent the evidence is."
     )
     evidence_note: str = Field(description="One sentence: what evidence this is based on.")
+    sources: list[str] = Field(default=[], description="URLs of web pages you relied on.")
 
 
-# --- Verifier -----------------------------------------------------------------------------
-
-Effect = Literal["fatal", "weakening", "ok"]
-
-
-class Check(BaseModel):
-    """One grounded check. Built by code from a tool result, never written by the LLM."""
-
-    name: str
-    measured: float | int | str  # the measured value
-    threshold: str  # e.g. ">= 3 pages is fatal"
-    evidence: list[str]  # URLs, post ids, paper ids... (a check without evidence is discarded)
-    effect: Effect
-    note: str = ""
-
-
-class VerifierDecision(BaseModel):
-    """What the LLM decides after the checks. Code then applies hard rules on top."""
-
-    verdict: Literal["accept", "reject", "disputed"]
-    reason: str = Field(description="One or two sentences, naming the checks it rests on.")
-    relies_on: list[str] = Field(default=[], description="Names of the checks used.")
-    reinvestigate_request: str = Field(
-        default="",
-        description="Only if one targeted re-check by the investigator could settle it: what to"
-        " check. Empty otherwise.",
-    )
-
-
-class VerifierResult(BaseModel):
-    verdict: Literal["accept", "reject", "disputed"]
-    checks: list[Check]
-    reason: str
-    reinvestigate_request: str | None = None
-
-
-class PageJudgement(BaseModel):
+class WebPage(BaseModel):
     url: str
     title: str = ""
-    same_meaning: bool = Field(description="Does this page explain the claimed meaning?")
+    says: str = Field(default="", description="What the page says the term means. One line.")
     date: str | None = Field(default=None, description="Publication date YYYY-MM-DD, if shown.")
 
 
-class PageJudgements(BaseModel):
-    pages: list[PageJudgement]
-
-
-class PostFit(BaseModel):
-    number: int
-    fits: bool = Field(description="Does the claimed meaning explain how this post uses the term?")
-    sense: int = Field(description="Number (1, 2, ...) of the sense in `senses` this post uses.")
-
-
-class MeaningFit(BaseModel):
-    senses: list[str] = Field(
-        description="First: the distinct meanings the posts use (1 to 3). Different aspects,"
-        " causes or consequences of ONE meaning are one sense.",
-    )
-    posts: list[PostFit]
+class WebPages(BaseModel):
+    pages: list[WebPage]

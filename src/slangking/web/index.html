@@ -53,31 +53,28 @@
   .chart > div { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; }
   .chart-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
   .empty { color: var(--muted); text-align: center; padding: 40px 0; }
-  .verdict { font-size: 12px; padding: 1px 8px; border-radius: 99px; margin-left: 8px;
-             font-weight: 500; vertical-align: middle; }
-  .v-accepted { background: #dcfce7; color: #166534; }
-  .v-discarded { background: #fee2e2; color: #991b1b; }
-  .v-watchlist { background: #fef3c7; color: #92400e; }
-  .v-candidate { background: var(--line); color: var(--muted); }
-  table.checks { width: 100%; border-collapse: collapse; font-size: 13px; }
-  table.checks td { border-top: 1px solid var(--line); padding: 4px 6px; vertical-align: top; }
-  .fatal { color: #b91c1c; font-weight: 600; } .weakening { color: #b45309; }
-  .rejected { opacity: .7; }
+  .pill { font-size: 12px; padding: 1px 8px; border-radius: 99px; margin-left: 8px;
+          font-weight: 500; vertical-align: middle; background: var(--line); color: var(--muted); }
+  .two { background: #fef3c7; color: #92400e; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.data td, table.data th { border-top: 1px solid var(--line); padding: 3px 6px;
+                                 text-align: left; vertical-align: top; }
+  table.data th { color: var(--muted); font-weight: 500; }
+  .judged { opacity: .75; }
   .toggle { background: none; border: none; color: var(--accent); font: inherit;
             cursor: pointer; padding: 8px 0; }
-  .round { font-size: 14px; margin: 6px 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>SlangKing <span id="mode" class="badge" hidden>mock data</span></h1>
-  <p class="subtitle">Candidate slang terms with what they seem to mean. A Verifier agent
-     checks each claim with web, Wikipedia, arXiv and fresh posts; discarded terms are
-     hidden. Not ranked yet: scoring comes next.</p>
+  <p class="subtitle">Rising slang from AI Twitter and Bluesky, with what it means. An
+     Investigator agent checks each word's history (posts, accounts, questions, the web) and
+     decides whether it is rising; a Decoder agent works out the meaning.</p>
   <input id="search" type="search" placeholder="Search terms or meanings…">
   <div id="list"></div>
   <button id="toggle" class="toggle" hidden></button>
-  <div id="rejected"></div>
+  <div id="judged"></div>
 </main>
 
 <script>
@@ -91,48 +88,69 @@ function el(tag, className, text) {
   return node;
 }
 
+function pct(x) { return `${Math.round(x * 100)}%`; }
+
 function confidenceView(confidence) {
-  if (confidence == null) return el("span", "conf", "not investigated yet");
-  const wrap = el("span", "conf", `confidence ${Math.round(confidence * 100)}%`);
+  const wrap = el("span", "conf", `confidence ${pct(confidence)}`);
   const bar = el("span", "bar");
   const fill = el("span");
-  fill.style.width = `${Math.round(confidence * 100)}%`;
+  fill.style.width = pct(confidence);
   bar.append(fill);
   wrap.append(bar);
   return wrap;
 }
 
-function statusBadge(t) {
-  const labels = {
-    accepted: "✓ verified", watchlist: "~ watchlist (disputed)",
-    discarded: "✗ discarded", candidate: "waiting for evidence",
-  };
-  return el("span", `verdict v-${t.status}`, labels[t.status] || t.status);
+// Only http(s) links become clickable; anything else stays plain text.
+function linkNode(url, label) {
+  if (!/^https?:\/\//.test(url)) return el("span", null, label || url);
+  const a = el("a", null, label || url);
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
 }
 
-// Only http(s) links become clickable; anything else (post ids, notes) stays plain text.
-function evidenceNode(text) {
-  if (/^https?:\/\//.test(text)) {
-    const a = el("a", null, text);
-    a.href = text;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    return a;
+function section(box, title, ...nodes) {
+  box.append(el("h3", null, title), ...nodes);
+}
+
+function table(headers, rows) {
+  const t = el("table", "data");
+  const head = document.createElement("tr");
+  headers.forEach((h) => head.append(el("th", null, h)));
+  t.append(head);
+  for (const cells of rows) {
+    const tr = document.createElement("tr");
+    cells.forEach((c) => tr.append(c instanceof Node ? wrapTd(c) : el("td", null, String(c))));
+    t.append(tr);
   }
-  return el("span", null, text);
+  return t;
+}
+
+function wrapTd(node) { const td = el("td"); td.append(node); return td; }
+
+function barChart(values, labels) {
+  const max = Math.max(1, ...values);
+  const chart = el("div", "chart");
+  values.forEach((v, i) => {
+    const bar = el("div");
+    bar.style.height = `${(v / max) * 100}%`;
+    bar.title = `${labels[i]}: ${v}`;
+    chart.append(bar);
+  });
+  const axis = el("div", "chart-labels");
+  axis.append(el("span", null, labels[0]), el("span", null, labels[labels.length - 1]));
+  return [chart, axis];
 }
 
 function card(t) {
-  const node = el("div", t.status === "discarded" ? "card rejected" : "card");
+  const node = el("div", "card");
   const head = el("div", "row");
   const name = el("span", "term", t.term);
-  name.append(statusBadge(t));
+  if (t.other_senses.length) name.append(el("span", "pill two", "several meanings"));
   head.append(name, confidenceView(t.confidence));
-  node.append(head);
-  if (t.meaning) node.append(el("p", "meaning", t.meaning));
-  node.append(el("div", "meta",
-    `seen on ${t.days_seen} day${t.days_seen === 1 ? "" : "s"} · ` +
-    `used by ${t.accounts} account${t.accounts === 1 ? "" : "s"} · first seen ${t.first_seen}`));
+  node.append(head, el("p", "meaning", t.meaning));
+  node.append(el("div", "meta", `published ${t.published_on} · first seen ${t.first_seen}`));
   if (t.example) node.append(el("p", "example", t.example));
   node.addEventListener("click", () => toggleDetail(node, t.term));
   return node;
@@ -144,75 +162,99 @@ async function toggleDetail(node, term) {
   const res = await fetch(`/api/terms/${encodeURIComponent(term)}`);
   if (!res.ok) return;
   const d = await res.json();
+  const s = d.signals;
   const box = el("div", "detail");
-  if (d.usage) box.append(el("h3", null, "How it's used"), el("p", null, d.usage));
-  if (d.evidence_note) box.append(el("h3", null, "Evidence"), el("p", "meta", d.evidence_note));
-  if (d.status_reason) box.append(el("h3", null, "Verifier"), el("p", "meta", d.status_reason));
-  if (d.checks.length) {
-    const table = el("table", "checks");
-    for (const c of d.checks) {
-      const row = document.createElement("tr");
-      const evidence = el("td");
-      c.evidence.slice(0, 3).forEach((e, i) => {
-        if (i) evidence.append(document.createElement("br"));
-        evidence.append(evidenceNode(e));
-      });
-      row.append(el("td", c.effect, c.name), el("td", null, String(c.measured)),
-                 el("td", "meta", c.threshold), evidence);
-      table.append(row);
-    }
-    box.append(el("h3", null, `Checks (${d.verifier_mode} mode)`), table);
+  box.addEventListener("click", (e) => e.stopPropagation());  // clicks inside keep it open
+
+  section(box, "How it's used", el("p", null, d.usage));
+  if (d.who_uses_it) section(box, "Who uses it", el("p", null, d.who_uses_it));
+  if (d.other_senses.length) {
+    section(box, "Other meanings people use", ...d.other_senses.map((m) => el("p", "meta", `• ${m}`)));
   }
-  if (d.examples.length) {
-    box.append(el("h3", null, "Example posts"));
-    for (const text of d.examples) box.append(el("p", "example", text));
+  if (d.examples.length) section(box, "Example posts", ...d.examples.map((x) => el("p", "example", x)));
+
+  const inv = d.investigation;
+  section(box, "Why it's rising",
+    el("p", null, inv.reason),
+    el("p", "meta", `Investigator, ${inv.day}: ${inv.verdict} (${inv.kind.replaceAll("_", " ")}), ` +
+                    `confidence ${pct(inv.confidence)}`),
+    el("p", "meta", `Scout: ${d.scout_reason}`));
+
+  if (s.posts_per_day.length) {
+    section(box, "Posts per day (X + Bluesky)",
+      ...barChart(s.posts_per_day.map((p) => p.x + p.bluesky), s.posts_per_day.map((p) => p.day)));
   }
-  if (d.posts_per_day.length) {
-    box.append(el("h3", null, "Posts per day"));
-    const max = Math.max(...d.posts_per_day.map((p) => p.posts));
-    const chart = el("div", "chart");
-    for (const p of d.posts_per_day) {
-      const bar = el("div");
-      bar.style.height = `${(p.posts / max) * 100}%`;
-      bar.title = `${p.day}: ${p.posts} posts`;
-      chart.append(bar);
-    }
-    const labels = el("div", "chart-labels");
-    labels.append(el("span", null, d.posts_per_day[0].day),
-                  el("span", null, d.posts_per_day[d.posts_per_day.length - 1].day));
-    box.append(chart, labels);
+  if (s.questions_per_day.length) {
+    section(box, "People asking what it means, per day",
+      ...barChart(s.questions_per_day.map((p) => p.count), s.questions_per_day.map((p) => p.day)));
   }
+  if (s.accounts) {
+    const a = s.accounts;
+    section(box, "Who is using it (sampled posts)",
+      table(["day", "posts", "accounts", "new to the term"],
+            a.days.map((r) => [r.day, r.sampled, r.accounts, r.new])),
+      el("p", "meta", `${a.accounts} accounts in ${a.posts} posts; top account wrote ` +
+                      `${pct(a.top_account_share)}, top 3 wrote ${pct(a.top3_share)}; ` +
+                      `${pct(a.new_account_share)} from brand-new accounts.`));
+  }
+  if (s.web_pages.length) {
+    section(box, "On the web",
+      table(["date", "page", "says"],
+            s.web_pages.map((p) => [p.date || "-", linkNode(p.url, p.title || p.url), p.says])));
+  }
+  if (s.reference) {
+    const r = s.reference;
+    section(box, "Reference lookups",
+      el("p", "meta", `${r.entries.length} Wikipedia/Wikidata entries, ${r.papers} arXiv papers.`));
+  }
+  if (d.sources.length) section(box, "Sources the Decoder used", ...d.sources.map((u) => wrapP(linkNode(u))));
+  section(box, "Evidence", el("p", "meta", d.evidence_note));
   node.append(box);
 }
 
+function wrapP(node) { const p = el("p", "meta"); p.append(node); return p; }
+
+function judgedCard(t) {
+  const node = el("div", "card judged");
+  const head = el("div", "row");
+  const name = el("span", "term", t.term);
+  const label = t.status === "too_early" ? `too early · look again ${t.recheck_on}` : "not rising";
+  name.append(el("span", "pill", label));
+  head.append(name, el("span", "conf", t.kind.replaceAll("_", " ")));
+  node.append(head, el("p", "meta", t.reason), el("div", "meta", `judged ${t.day}`));
+  return node;
+}
+
 let terms = [];
-let showRejected = false;
+let judged = [];
+let showJudged = false;
 
 function render() {
   const q = document.getElementById("search").value.trim().toLowerCase();
-  const matches = terms.filter((t) =>
-    t.term.includes(q) || (t.meaning || "").toLowerCase().includes(q));
-  const kept = matches.filter((t) => t.status !== "discarded");
-  const rejected = matches.filter((t) => t.status === "discarded");
-
+  const hit = (t) => t.term.includes(q) || (t.meaning || t.reason || "").toLowerCase().includes(q);
+  const shown = terms.filter(hit);
   const list = document.getElementById("list");
-  list.replaceChildren(...kept.map(card));
-  if (!kept.length) list.append(el("p", "empty", terms.length ? "No matches." : "No candidates yet."));
+  list.replaceChildren(...shown.map(card));
+  if (!shown.length) list.append(el("p", "empty", terms.length ? "No matches." : "Nothing published yet."));
 
+  const others = judged.filter(hit);
   const toggle = document.getElementById("toggle");
-  toggle.hidden = !rejected.length;
-  toggle.textContent = `${showRejected ? "Hide" : "Show"} discarded (${rejected.length})`;
-  document.getElementById("rejected").replaceChildren(...(showRejected ? rejected.map(card) : []));
+  toggle.hidden = !judged.length;
+  toggle.textContent = `${showJudged ? "Hide" : "Show"} terms judged not rising or too early (${others.length})`;
+  document.getElementById("judged").replaceChildren(...(showJudged ? others.map(judgedCard) : []));
 }
 
 async function main() {
   const health = await (await fetch("/api/health")).json();
   document.getElementById("mode").hidden = !health.mock;
-  terms = await (await fetch("/api/terms")).json();
+  [terms, judged] = await Promise.all([
+    fetch("/api/terms").then((r) => r.json()),
+    fetch("/api/judged").then((r) => r.json()),
+  ]);
   render();
   document.getElementById("search").addEventListener("input", render);
   document.getElementById("toggle").addEventListener("click", () => {
-    showRejected = !showRejected;
+    showJudged = !showJudged;
     render();
   });
 }

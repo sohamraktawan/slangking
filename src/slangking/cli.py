@@ -13,22 +13,14 @@ from slangking.budget import BudgetGuard
 from slangking.collector import collect as run_collector
 from slangking.communities import load_communities
 from slangking.config import Provider, Settings, get_settings
+from slangking.decoder import decode as run_decoder
 from slangking.graph import Context, build_graph
 from slangking.investigator import investigate as run_investigator
 from slangking.llm import get_chat_model
 from slangking.lookups import Lookups, load_domains, make_lookups
-from slangking.pipeline import PipelineKit, run_pipeline
 from slangking.safety import load_blocklist
 from slangking.scout import run_scout, same_term
-from slangking.sources.mock import (
-    DECOY_NOTES,
-    KNOWN_WORDS,
-    PLANTED_BY_TERM,
-    PLANTED_TERMS,
-    MockSource,
-)
-from slangking.verifier import Report, VerifierKit
-from slangking.verifier import verify as run_verifier
+from slangking.sources.mock import FIXED_TERMS, PLANTED_BY_TERM, PLANTED_TERMS, MockSource
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
@@ -119,9 +111,8 @@ def usage(day: DayOpt = None) -> None:
 
 @app.command()
 def daily(day: DayOpt = None) -> None:
-    """The daily pipeline: collect -> scout -> safety -> review (a LangGraph graph).
-
-    review = investigate -> verify -> accepted / discarded / watchlist, per eligible term."""
+    """The daily pipeline (a LangGraph graph):
+    collect -> scout -> safety -> investigate -> decode -> publish."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
@@ -137,7 +128,7 @@ def daily(day: DayOpt = None) -> None:
         communities=load_communities(settings.communities_path),
         blocklist=load_blocklist(settings.blocklist_path),
         investigator=_models(settings),
-        verifier=_models(settings),
+        decoder=_models(settings),
         lookups=_lookups(settings, conn, lock),
         lock=lock,
     )
@@ -149,16 +140,18 @@ def daily(day: DayOpt = None) -> None:
     typer.echo(f"  candidates     {len(state['candidates'])}")
     typer.echo(f"  kept           {len(state['kept'])}: {', '.join(state['kept'])}")
     typer.echo(f"  blocked        {len(state['blocked'])}")
-    typer.echo(f"  reviewed       {len(state['reviewed'])}")
-    for term, outcome in state["reviewed"].items():
-        typer.echo(f"    {term:<22} {outcome}")
+    for title, key in (("investigated", "investigated"), ("decoded", "decoded"),
+                       ("published", "published")):  # fmt: skip
+        typer.echo(f"  {title:<14} {len(state[key])}")
+        for term, outcome in state[key].items():
+            typer.echo(f"    {term:<22} {outcome}")
     _print_llm_usage(conn, before)
     conn.close()
 
 
 @app.command()
 def candidates(day: DayOpt = None) -> None:
-    """Candidate terms seen on a day, with distinct authors and one example post."""
+    """Candidate terms seen on a day, with their status and the Scout's reason."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
@@ -168,51 +161,78 @@ def candidates(day: DayOpt = None) -> None:
     typer.echo(f"Candidates on {d}:")
     for r in rows:
         new = " (new)" if r["first_seen"] == d.isoformat() else ""
-        typer.echo(f"  {r['term']:<24} authors {r['authors']:>3}{new}")
-        typer.echo(f"      e.g. {r['example'][:90]}")
+        typer.echo(f"  {r['term']:<24} {r['status']}{new}")
+        typer.echo(f"      {r['scout_reason'][:110]}")
     if not rows:
         typer.echo("  none")
 
 
 @app.command()
 def investigate(term: str, day: DayOpt = None) -> None:
-    """Run the Investigator on one candidate term and print every step it takes."""
+    """Run the Investigator on one term (is it rising?) and print every step it takes."""
     settings = get_settings()
     d = _day(day)
     term = term.lower()
     conn = db.connect(settings.database)
-    if term not in db.known_terms(conn):
-        raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
-    _, bluesky = _sources(settings, conn)
+    _require_known(conn, term)
+    lock = threading.Lock()
+    x, bluesky = _sources(settings, conn)
     before = db.last_llm_call_id(conn)
-    result = run_investigator(
-        conn,
-        term,
-        d,
-        _models(settings),
-        bluesky,
-        load_blocklist(settings.blocklist_path),
-        posts_budget=settings.investigator_posts_per_term,
-        max_rounds=settings.investigator_max_rounds,
-        on_step=_print_step,
-    )
+    verdict = run_investigator(
+        conn, term, d, _models(settings), x, bluesky, _lookups(settings, conn, lock), lock,
+        settings, load_blocklist(settings.blocklist_path), on_step=_print_step,
+    )  # fmt: skip
+    typer.echo("")
+    if verdict is None:
+        typer.echo("No verdict.")
+    else:
+        typer.echo(f"Verdict:    {verdict.verdict} ({verdict.kind}), confidence "
+                   f"{verdict.confidence:.2f}")  # fmt: skip
+        typer.echo(f"Reason:     {verdict.reason}")
+        if verdict.verdict == "too_early":
+            typer.echo(f"Look again: in {max(1, verdict.recheck_in_days)} days")
+    if settings.use_mock_sources:
+        typer.echo(f"Answer key: {_answer_key(term)}")
+    _print_llm_usage(conn, before)
+    conn.close()
+
+
+@app.command()
+def decode(term: str, day: DayOpt = None) -> None:
+    """Run the Decoder on one term (what does it mean?) and print every step it takes."""
+    settings = get_settings()
+    d = _day(day)
+    term = term.lower()
+    conn = db.connect(settings.database)
+    _require_known(conn, term)
+    lock = threading.Lock()
+    x, bluesky = _sources(settings, conn)
+    before = db.last_llm_call_id(conn)
+    result = run_decoder(
+        conn, term, d, _models(settings), x, bluesky, _lookups(settings, conn, lock), lock,
+        settings, on_step=_print_step,
+    )  # fmt: skip
     typer.echo("")
     if result is None:
-        typer.echo("No conclusion (no evidence found).")
+        typer.echo("No meaning found.")
     else:
-        inv = result.investigation
-        typer.echo(f"Meaning:    {inv.meaning}")
-        typer.echo(f"Usage:      {inv.usage}")
-        typer.echo(f"Confidence: {inv.confidence:.2f}   ({inv.evidence_note})")
-        if settings.use_mock_sources:
-            typer.echo(f"Answer key: {_answer_key(term)}")
+        typer.echo(f"Meaning:      {result.meaning}")
+        typer.echo(f"Usage:        {result.usage}")
+        typer.echo(f"Who uses it:  {result.who_uses_it}")
+        for sense in result.other_senses:
+            typer.echo(f"Other sense:  {sense}")
+        typer.echo(f"Confidence:   {result.confidence:.2f}   ({result.evidence_note})")
+        for url in result.sources:
+            typer.echo(f"Source:       {url}")
+    if settings.use_mock_sources:
+        typer.echo(f"Answer key: {_answer_key(term)}")
     _print_llm_usage(conn, before)
     conn.close()
 
 
 @app.command()
 def investigations(day: DayOpt = None) -> None:
-    """What the Investigator concluded on a day: meaning, confidence, examples."""
+    """The Investigator's verdicts on a day (with the answer key in mock mode)."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
@@ -220,20 +240,11 @@ def investigations(day: DayOpt = None) -> None:
     conn.close()
 
     typer.echo(f"Investigations on {d}:")
-    conn = db.connect(settings.database)
-    statuses = {t["term"]: t for t in db.term_summaries(conn)}
-    conn.close()
     for r in rows:
-        typer.echo(
-            f"\n  {r['term']}  (confidence {r['confidence']:.2f}, read {r['posts_read']} posts)"
-        )
-        typer.echo(f"    meaning: {r['meaning']}")
-        typer.echo(f"    usage:   {r['usage']}")
-        for ex in r["examples"][:2]:
-            typer.echo(f"    e.g.     {ex[:90]}")
-        status = statuses.get(r["term"])
-        if status:
-            typer.echo(f"    status:  {status['status']} {status['status_reason'][:100]}")
+        typer.echo(f"\n  {r['term']}: {r['verdict']} ({r['kind']}), confidence "
+                   f"{r['confidence']:.2f}" + (f", look again {r['recheck_on']}"
+                                              if r["recheck_on"] else ""))  # fmt: skip
+        typer.echo(f"    {r['reason']}")
         if settings.use_mock_sources:
             typer.echo(f"    answer key: {_answer_key(r['term'])}")
     if not rows:
@@ -241,111 +252,50 @@ def investigations(day: DayOpt = None) -> None:
 
 
 @app.command()
-def verify(
-    term: str,
-    day: DayOpt = None,
-    mode: Annotated[
-        str | None, typer.Option(help="Override VERIFIER_MODE: agent | fixed | none.")
-    ] = None,
-) -> None:
-    """Investigate and verify one candidate term, printing every step and every check."""
-    settings = get_settings()
-    if mode:
-        settings = settings.model_copy(update={"verifier_mode": mode})
-    d = _day(day)
-    term = term.lower()
-    conn = db.connect(settings.database)
-    if term not in db.known_terms(conn):
-        raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
-    lock = threading.Lock()
-    _, bluesky = _sources(settings, conn)
-    kit = PipelineKit(
-        conn,
-        settings,
-        _models(settings),
-        _models(settings),
-        bluesky,
-        load_blocklist(settings.blocklist_path),
-        _lookups(settings, conn, lock),
-        lock,
-    )
-    before = db.last_llm_call_id(conn)
-    outcome = run_pipeline(kit, term, d, on_step=_print_labelled_step)
-
-    typer.echo(f"\nOutcome: {outcome}")
-    v = db.latest_verifications(conn).get(term)
-    if v:
-        typer.echo(f"Verifier ({v['mode']}): {v['verdict']}. {v['reason']}")
-        for c in v["checks"]:
-            typer.echo(f"  {c['effect']:<9} {c['name']:<22} {str(c['measured'])[:60]}")
-            typer.echo(
-                f"            threshold: {c['threshold']}; evidence: {c['evidence'][0][:70]}"
-            )
-        typer.echo(
-            f"  {v['tool_calls']} tool calls, {v['api_calls']} API calls, "
-            f"${v['cost_usd']:.4f}, {v['latency_ms']} ms"
-        )
-        for call in db.tool_calls_for(conn, v["id"]):
-            typer.echo(f"  - {call['tool']}: {call['why']} ({call['latency_ms']} ms)")
-    if settings.use_mock_sources:
-        typer.echo(f"Answer key: {_answer_key(term)}")
-    _print_llm_usage(conn, before)
-    conn.close()
-
-
-@app.command("verifier-eval")
-def verifier_eval(day: DayOpt = None) -> None:
-    """Compare VERIFIER_MODE agent / fixed / none on the same reports (real LLM calls).
-
-    Uses each term's latest investigation as the report. Statuses are not changed; every
-    run is still logged in `verifications` (with its mode) for later evals.
-    """
+def published(day: DayOpt = None) -> None:
+    """The word list published on a day."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
-    lock = threading.Lock()
-    _, bluesky = _sources(settings, conn)
-    reports = db.latest_reports(conn)
-    typer.echo(f"{'term':<20}{'mode':<7}{'verdict':<10}{'tools':>6}{'cost $':>9}{'ms':>8}  reason")
-    for term, r in reports.items():
-        for mode in ("none", "fixed", "agent"):  # agent last: the page shows its checks
-            s = settings.model_copy(update={"verifier_mode": mode})
-            kit = VerifierKit(
-                conn, s, _models(s), bluesky, load_blocklist(s.blocklist_path),
-                _lookups(s, conn, lock), lock,
-            )  # fmt: skip
-            report = Report(term, r["meaning"], r["confidence"], r["evidence"], r["examples"])
-            result = run_verifier(kit, report, d)
-            v = db.latest_verifications(conn)[term]
-            typer.echo(
-                f"{term[:19]:<20}{mode:<7}{result.verdict:<10}{v['tool_calls']:>6}"
-                f"{v['cost_usd']:>9.4f}{v['latency_ms']:>8}  {result.reason[:60]}"
-            )
+    rows = db.published_on(conn, d)
     conn.close()
+
+    typer.echo(f"Published on {d}:")
+    for t in rows:
+        typer.echo(f"\n  {t['term']}  (confidence {t['confidence']:.2f})")
+        typer.echo(f"    meaning: {t['meaning']}")
+        for sense in t["other_senses"]:
+            typer.echo(f"    also:    {sense}")
+        typer.echo(f"    who:     {t['who_uses_it']}")
+        for ex in t["examples"][:2]:
+            typer.echo(f"    e.g.     {ex[:90]}")
+        if settings.use_mock_sources:
+            typer.echo(f"    answer key: {_answer_key(t['term'])}")
+    if not rows:
+        typer.echo("  none")
 
 
 @app.command()
 def lookup(
     kind: Annotated[str, typer.Argument(help="web | entity | arxiv")],
     term: str,
-    meaning: Annotated[str, typer.Option(help="Claimed meaning (for web).")] = "",
     live: Annotated[bool, typer.Option(help="Use the real services (web search is paid).")] = False,
     day: DayOpt = None,
 ) -> None:
-    """Run one Verifier lookup directly, for checking the services. Not cached."""
+    """Run one lookup directly, for checking the services. Not cached."""
     settings = get_settings()
     if live:
-        settings = settings.model_copy(update={"verifier_lookups": "live"})
+        settings = settings.model_copy(update={"lookups": "live"})
     conn = db.connect(settings.database)
     lookups = _lookups(
         settings.model_copy(update={"lookup_cache_days": -1}), conn, threading.Lock()
     )
     d, term = _day(day), term.lower()
     if kind == "web":
-        r = lookups.web(term, meaning or "(no meaning given)", d)
-        typer.echo(f"{len(r.pages)} pages ({r.query_note}); searches: {r.usage.searches}")
+        r = lookups.web(term, d)
+        typer.echo(f"{len(r.pages)} pages ({r.note}); searches: {r.usage.searches}")
         for p in r.pages:
-            typer.echo(f"  {'same' if p.same_meaning else 'other'} meaning  {p.date}  {p.url}")
+            typer.echo(f"  {p.date}  {p.url}\n      says: {p.says[:100]}")
     elif kind == "entity":
         found, _ = lookups.entity(term, d)
         for e in found:
@@ -411,7 +361,8 @@ def scout_eval(
 
 
 def _models(settings: Settings) -> Models:
-    """Models for an agent: the loop at default effort (real decisions), conclude at low."""
+    """Models for an agent: the loop at default effort (real decisions), the forced final
+    answer at low effort."""
     return Models(
         agent=get_chat_model(settings),
         conclude=get_chat_model(settings, effort="low"),
@@ -421,12 +372,13 @@ def _models(settings: Settings) -> Models:
 
 
 def _lookups(settings: Settings, conn, lock: threading.Lock) -> Lookups:
-    if settings.verifier_lookups == "live" and settings.llm_provider != "anthropic":
+    live = settings.lookups == "live"
+    if live and settings.llm_provider != "anthropic":
         raise typer.BadParameter("Live web lookups use Anthropic web search (LLM_PROVIDER).")
     return make_lookups(
         conn,
-        settings.verifier_lookups,
-        get_chat_model(settings, effort="low"),
+        settings.lookups,
+        get_chat_model(settings, effort="low") if live else None,  # mock: no LLM at all
         load_domains(settings.web_domains_path),
         settings.web_max_searches,
         settings.lookup_cache_days,
@@ -434,41 +386,39 @@ def _lookups(settings: Settings, conn, lock: threading.Lock) -> Lookups:
     )
 
 
-def _print_labelled_step(who: str, node: str, update: dict) -> None:
-    typer.echo(f"[{who}]", nl=False)
-    _print_step(node, update)
+def _require_known(conn, term: str) -> None:
+    if term not in db.known_terms(conn):
+        raise typer.BadParameter(f"'{term}' is not a candidate yet. Run `slangking daily` first.")
 
 
 def _print_step(node: str, update: dict) -> None:
-    """Live trace of the Investigator: what the agent decided and what the tools returned."""
+    """Live trace of an agent: what it decided and what the tools returned."""
     if node == "agent":
         msg = update["messages"][-1]
         for call in msg.tool_calls:
             args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
-            typer.echo(f"→ agent calls {call['name']}({args})")
+            typer.echo(f"→ agent calls {call['name']}({args[:300]})")
         if not msg.tool_calls:
-            typer.echo(f"→ agent is done: {msg.text[:200]}")
+            typer.echo(f"→ agent stops without answering: {msg.text[:200]}")
     elif node == "tools":
         for msg in update["messages"]:
             lines = msg.text.splitlines()
-            if len(lines) > 5:  # long result: show the first lines and the budget line
-                lines = lines[:4] + ["..."] + lines[-1:]
+            if len(lines) > 8:  # long result: show the first lines and the last one
+                lines = lines[:6] + ["..."] + lines[-1:]
             for line in lines:
-                typer.echo(f"    {line[:110]}")
-    elif node == "conclude":
-        typer.echo("→ conclude: writing the structured answer")
+                typer.echo(f"    {line[:120]}")
+    elif node == "force":
+        typer.echo("→ force: one structured call for the final answer")
 
 
 def _answer_key(term: str) -> str:
-    """Mock mode: what the term really is. Matches name variants ("tensored")."""
+    """Mock mode: what a good Investigator should conclude. Matches name variants."""
     for key, planted in PLANTED_BY_TERM.items():
         if same_term(term, key):
-            return planted.meaning
-    for key, note in DECOY_NOTES.items():
+            return planted.expected
+    for key, fixed in FIXED_TERMS.items():
         if same_term(term, key):
-            return note
-    if term in (w.lower() for w in KNOWN_WORDS):
-        return "decoy: an established word that people ask about"
+            return fixed.expected
     return "not planted (the Scout found it on its own)"
 
 

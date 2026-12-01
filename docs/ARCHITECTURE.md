@@ -1,11 +1,11 @@
 # SlangKing Architecture
 
-How SlangKing is built today (Stage 5, part 1: the Verifier). For *what* it should do and *why*, see
-[`DESIGN.md`](DESIGN.md). This document explains *how* the code does it.
+How SlangKing is built today: collector → Scout → safety → **Investigator** (is it rising?)
+→ **Decoder** (what does it mean?) → publish → website. For *what* it should do and *why*,
+see [`DESIGN.md`](DESIGN.md). This document explains *how* the code does it.
 
-**Status:** Stages 0–4 and the Verifier (Stage 5, part 1) are built and run end to end on
-**mock data**. Real X and Bluesky clients, scoring, the Hunter, the lifecycle and evals are
-not built yet; see
+**Status:** runs end to end on **mock data**. Real X and Bluesky clients, the Lifecycle
+Manager, the Website Manager, the Improver and evals are not built yet; see
 [What's not built yet](#whats-not-built-yet).
 
 ---
@@ -15,21 +15,20 @@ not built yet; see
 ```
                          config/communities.yaml
                                    │
- ┌──────────────────────── daily: `slangking daily` (one LangGraph graph) ─────────────────────────┐
- │                                                                                                  │
- │   collect ──────────► scout ──────────► safety ──────────► review ───────────────► END           │
- │   plain code          1 LLM step        word list +        pipeline per eligible   │
- │   reads ~1000 posts   finds candidate   1 LLM check        Investigator → Verifier │
- │   within budgets      terms             per day            (two agents, ≤3 rounds) │
- │      │                  │                  │                  │                    │
- └──────┼──────────────────┼──────────────────┼──────────────────┼────────────────────┘
-        ▼                  ▼                  ▼                  ▼
-     posts              terms            safety_checks       investigations, terms.status
-     api_usage          term_posts       (never public)      verifications, lookup_cache
-        └──────────────────────────── SQLite ─────────────────────────────┘
-                                         │  read-only
-                                         ▼
-                         FastAPI (`slangking serve`) ──► web page in the browser
+ ┌──────────────────────────── daily: `slangking daily` (one LangGraph graph) ─────────────────────────────┐
+ │                                                                                                          │
+ │  collect ──► scout ──► safety ──► investigate ─────────► decode ──────────► publish ──► END             │
+ │  plain code  1 LLM     word list  agent per term:        agent per rising    plain code:                 │
+ │  ~1000 posts step      + 1 LLM    rising / too_early /   term: meaning,      word list on public         │
+ │  in budgets            check      not_rising             confidence          text, daily snapshot        │
+ └──────┬──────────┬─────────┬──────────────┬───────────────────────┬──────────────────┬───────────────────┘
+        ▼          ▼         ▼              ▼                       ▼                  ▼
+     posts      terms   safety_checks   investigations          decodings          publications
+     api_usage  term_posts              agent_tool_calls        (examples linked)  (public snapshots)
+        └──────────────────────────────────── SQLite ───────────────────────────────────┘
+                                                │  read-only
+                                                ▼
+                               FastAPI (`slangking serve`) ──► web page in the browser
 ```
 
 One run of `slangking daily` does everything for one day. The web server is separate and
@@ -41,13 +40,14 @@ only **reads** the database.
 
 | Principle | What it means in the code |
 |---|---|
-| **Not everything is an agent** | Collector and safety word list are plain code; the Scout is a single LLM call; only the Investigator and the Verifier are agents (they choose tools and decide when to stop). |
-| **Model-agnostic** | Only `llm.py` knows about providers. Everything else calls `get_chat_model()`. Switching Claude / OpenAI / local is one setting. |
-| **Cost first** | Haiku by default, every LLM call logged with tokens, every post read logged with cost, hard caps at several levels ([section 8](#8-cost-controls)). |
-| **Never trust the LLM where code can check** | Scout terms must appear in the posts they cite; example posts are chosen by number from posts actually read; mainstream sources must be real search results; safety fails closed; every Verifier check is computed by code and needs evidence; a fatal check always rejects. |
-| **Safety before anything public** | Unsafe terms never enter the `terms` table; example posts must pass the word list; the API is read-only and exposes no handles. |
-| **Mock first** | A deterministic fake X/Bluesky with planted slang and decoys, so the whole pipeline can be built and measured without paying for X. |
-| **Small, explainable code** | No frameworks beyond LangGraph/LangChain/FastAPI; the agent loop is built by hand, not with a prebuilt helper. |
+| **Not everything is an agent** | Collector, safety word list and publish are plain code; the Scout is a single LLM call; only the Investigator and the Decoder are agents (they choose tools and decide when to stop). |
+| **Code measures, agents decide** | No hard-coded decision rules (no "3 days / 5 accounts" gate, no "top 3 > 60%" rule). Tools return numbers computed by code; the agent weighs them. Budgets are cost caps, not decision rules. |
+| **Never trust the LLM where code can check** | Scout counts are computed by code; Scout terms must appear in a cited post; examples must be posts the Decoder really read; web sources must be URLs a tool really returned; public text is scrubbed of handles and checked against the word list; safety fails closed. |
+| **Model-agnostic** | Only `llm.py` knows about providers. Switching Claude / OpenAI / local is one setting. |
+| **Cost first, Haiku sparingly** | Haiku by default, every LLM call logged with tokens; the agents answer through a tool call (no extra "conclude" call); mock data and mock lookups use **no LLM at all**. |
+| **Safety before anything public** | Unsafe terms never enter `terms`; the website reads only published snapshots that passed the word list; no author handles anywhere public. |
+| **Mock first** | A deterministic fake X/Bluesky (posts, counts, replies, profiles, web pages) with planted slang and traps, generated by plain code. |
+| **Small, explainable code** | The agent loop is built by hand in LangGraph, not with a prebuilt helper. |
 
 ---
 
@@ -60,412 +60,368 @@ src/slangking/
 ├── db.py                  SQLite: schema, all queries
 ├── communities.py         loads config/communities.yaml
 ├── sources/
-│   ├── base.py            Post model + Source interface (what any source must offer)
-│   └── mock.py            deterministic fake X/Bluesky with planted slang + decoys
-├── budget.py              BudgetGuard: the one gate for every post read (caps + usage log)
-├── collector.py           Stage 1: daily collection (plain code)
+│   ├── base.py            Post + Account models, Source interface
+│   └── mock.py            deterministic fake X/Bluesky (plain code, no LLM)
+├── budget.py              BudgetGuard: the one gate for every source call (caps + usage log)
+├── collector.py           daily collection (plain code)
 ├── schemas.py             Pydantic shapes the LLM must answer in
 ├── prompts.py             system prompts
-├── scout.py               Stage 2: candidate terms (one LLM step)
-├── safety.py              Stage 2: word list + LLM safety check
-├── agent_loop.py          Stage 3/5: the hand-built LangGraph agent loop both agents use
-├── investigator_tools.py  Stage 3: the Investigator's tools + evidence/budget tracker
-├── investigator.py        Stage 3: the Investigator agent
-├── verifier_checks.py     Stage 5: the Verifier's mandatory checks (plain code)
-├── verifier_tools.py      Stage 5: the Verifier's tool registry, budget, grounding, logging
-├── verifier.py            Stage 5: the Verifier (agent / fixed / none modes, code rules)
-├── pipeline.py            Stage 5: investigate → verify → route (a graph of two agents)
-├── lookups.py             Stage 5: web, Wikipedia/Wikidata, arXiv (mock + live), cached
-├── graph.py               the daily LangGraph graph that connects the stages
-├── api.py                 Stage 4: FastAPI, read-only JSON API
-├── web/index.html         Stage 4: the web page (plain HTML + JS)
+├── scout.py               candidate terms (one LLM step) + reason with code-made counts
+├── safety.py              word list + LLM safety check; public_text() scrubbing
+├── agent_loop.py          the hand-built LangGraph agent loop both agents use
+├── investigator_tools.py  the Investigator's tools (history, accounts, questions, web...)
+├── investigator.py        the Investigator agent: is it rising?
+├── decoder_tools.py       the Decoder's tools (posts, replies, accounts, web)
+├── decoder.py             the Decoder agent: what does it mean?
+├── publish.py             publish (plain code): word-list check + daily snapshot
+├── lookups.py             web search, Wikipedia/Wikidata, arXiv (mock + live), cached
+├── graph.py               the daily LangGraph graph that connects everything
+├── api.py                 FastAPI, read-only JSON API
+├── web/index.html         the web page (plain HTML + JS)
 └── cli.py                 every command (`uv run slangking --help`)
 ```
-
-Dependencies point one way: `cli` and `graph` use everything; the stage modules use `db`,
-`llm`, `budget`, `schemas`, `prompts`; `db` and `llm` use nothing of ours except `config`
-and the `Post` model.
 
 ---
 
 ## 4. Sources and the budget gate
 
 ### The `Source` interface (`sources/base.py`)
-Any class with these methods can be a source. Mock and (future) real clients look the
-same to the rest of the code, so swapping mock for real changes no pipeline code.
+Mock and (future) real clients look the same to the rest of the code.
 
 | Method | Used by | Returns |
 |---|---|---|
 | `search(query, limit, day)` | Collector | posts matching a community query |
-| `user_posts(handle, limit, day)` | Collector | posts by a curated account |
-| `search_term(term, limit, day, questions)` | Investigator | posts containing a term (or asking about it) |
-| `replies(post_id, post_text, limit, day)` | Investigator | replies to a post |
+| `user_posts(handle, limit, day)` | Collector, Decoder | posts by one account |
+| `search_term(term, limit, day, questions)` | Investigator, Decoder | posts containing a term (or asking about it), any past day |
+| `count_term(term, since, until, questions)` | Investigator | posts per day, numbers only (X has a counts endpoint) |
+| `replies(post_id, post_text, limit, day)` | Investigator, Decoder | replies to a post (X and Bluesky) |
+| `user_profile(handle)` | Decoder | bio, followers, account age |
 
 ### `BudgetGuard` (`budget.py`)
-Wraps a source. **Every** post read goes through `BudgetGuard._fetch`:
-
-```
-request(limit) → shrink to what's left of today's platform cap → call source → log to api_usage
-```
-
-- Per-platform hard daily cap (`X_DAILY_POST_CAP`, `BLUESKY_DAILY_POST_CAP`).
-- Every call logged: day, platform, community, endpoint, query, posts returned, estimated cost.
-- Because remaining budget is computed from the log, re-running a day spends nothing extra.
+Wraps a source. Every call goes through it and is logged in `api_usage`. Post reads are
+shrunk to what's left of the platform's daily cap; counts and profile lookups read no posts
+and are logged with 0 posts. Re-running a day spends nothing extra.
 
 ### Collector (`collector.py`, plain code)
-For each community in `config/communities.yaml`: remaining budget = daily budget − already
-read today; split evenly across its X accounts, X queries and Bluesky queries; save posts
-(duplicates skipped by primary key). Two budget levels: per community (YAML) and per
-platform (the guard), and the stricter one wins.
+For each community: remaining budget = daily budget − already read today; split evenly
+across its X accounts, X queries and Bluesky queries; save posts.
 
 ---
 
 ## 5. The daily graph (`graph.py`)
 
-A LangGraph `StateGraph` with four nodes in a fixed order:
-
 ```
-START → collect → scout → safety → review → END
+START → collect → scout → safety → investigate → decode → publish → END
 ```
 
-- **State (`DailyState`)**: a dict passed from node to node. Each node returns only the keys
-  it changes (`collected`, `candidates`, `kept`, `blocked`, `reviewed`); LangGraph merges
-  them in.
-- **Runtime context (`Context`)**: things every node needs but that aren't data of this run:
-  DB connection, settings, LLMs, sources, word list. Passed once with
-  `graph.invoke({"day": d}, context=ctx)` and read in nodes as `runtime.context`. Tests pass
-  fakes here, which is how the whole graph is tested without network or cost.
+- **State (`DailyState`)**: each node returns only the keys it changes (`collected`,
+  `candidates`, `kept`, `blocked`, `investigated`, `decoded`, `published`).
+- **Runtime context (`Context`)**: DB connection, settings, LLMs, sources, word list,
+  lookups, the DB lock. Passed once with `graph.invoke({"day": d}, context=ctx)`; tests pass
+  fakes here.
 
 ### scout (`scout.py`): one structured LLM step
-1. Load the day's posts; group identical texts (each text is sent once, but every post with
-   that text still counts, e.g. 50 bot accounts posting the same line).
-2. Send numbered batches (`[12] text`) of `SCOUT_BATCH_SIZE` to the LLM with
-   `with_structured_output(ScoutOutput, method="json_schema")`.
-3. Plain-code checks on the answer: normalize terms; **hallucination guard** (keep only cited
-   posts that really contain the term); skip blocked terms; **same-term merge** ("tensored" /
-   "absolutely tensored" filed under one name; known names win, then the longer name); keep the
-   top `MAX_CANDIDATES_PER_DAY` by distinct authors.
+1. Group identical texts (sent once, but every post still counts).
+2. Numbered batches to the LLM (`json_schema` structured output). The prompt keeps
+   anything that might be slang, acronyms and product names included: **unusual**,
+   **unknown**, **repeated** or **asked about**.
+3. Plain code: normalize; keep a term only if a cited post really contains it; merge name
+   variants; then **count every post today that contains the term** (not just the ones the
+   LLM cited). The saved reason starts with those counts: *"seen in 14 posts by 11 accounts
+   today, 3 asking what it means. unknown, repeated: new compound word"*.
 
 ### safety (`safety.py`): two layers
-1. **Word list** (`config/blocklist.txt`, LDNOOBW English, CC-BY-4.0): whole-word,
-   case-insensitive regex. A hit blocks the term without any LLM call.
-2. **One LLM call per day** for new terms that pass the list (catches new coded terms a list
-   can't know). Missing verdict = blocked (**fails closed**); failed call = decide nothing today.
+Word list (`config/blocklist.txt`), then one LLM call per day for new terms (fails
+closed). Every verdict goes to `safety_checks`. `public_text()` is also used by the agents:
+it replaces @mentions and seen author handles with "someone" and hides text that matches
+the word list.
 
-Every verdict goes to `safety_checks` (training data for a future fine-tuned safety model).
-Only safe terms are saved to `terms`; example posts matching the word list are never linked.
+### investigate → decode → publish
+- **investigate**: new candidates (in the Scout's order) plus `too_early` terms whose
+  `recheck_on` day has come, up to `MAX_INVESTIGATIONS_PER_DAY`.
+- **decode**: every `rising` term not yet published (also ones that failed before), up to
+  `MAX_DECODES_PER_DAY`.
+- **publish**: each term decoded today (see [section 7](#7-publish-and-the-website)).
 
-### review: runs the pipeline for each term with enough evidence
-Terms in `kept` that are still `candidate` **and pass the evidence gate** (plain code):
-seen on at least `REVIEW_MIN_DAYS` (3) days and used by at least `REVIEW_MIN_ACCOUNTS` (5)
-accounts **outside our curated list** (curated accounts are early adopters by design; a
-term only they use is too early to judge, not "concentrated"),
-up to `MAX_REVIEWS_PER_DAY`. (History: the earlier Skeptic judged every term on day 1,
-when real rising slang has only 2–3 accounts, and rejected all planted terms as "one
-person's catchphrase"; a rejection is final.) Terms below the gate show as "waiting for
-evidence". See
-[section 6](#6-the-agents-investigator--verifier). Re-checking known terms over time will be
-the Hunter's job (later in Stage 5).
+Term status: `candidate` → `rising` | `too_early` | `not_rising` → `published`.
 
 ---
 
-## 6. The agents: Investigator → Verifier
+## 6. The agents: Investigator and Decoder
 
-Two agents, one loop. Both run the same small hand-built LangGraph graph
-(`agent_loop.py`); they differ only in prompt, tools, budget and conclude step:
+### The shared loop (`agent_loop.py`)
 
 ```
-START → agent ──should_continue?──yes──► tools (ToolNode) ──budget left?──yes──► agent
-          │ no                                               │ no
-          ▼                                                  ▼
-       conclude → END  ◄─────────────────────────────────────┘
+START → agent → route?
+                  ├─ called the answer tool ───────────────────► finish → END
+                  ├─ asked for tools, budget and rounds left ──► tools → (budget left?) → agent
+                  └─ anything else / budget gone ──────────────► force  → END
 ```
 
 | Part | What it does |
 |---|---|
-| **State** | `term`, `messages` (with the `add_messages` reducer: nodes *append* messages), `rounds`, `result` |
-| **agent** | The LLM with tools bound (`llm.bind_tools(tools)`). Replies with tool calls, or a note when done. |
-| **should_continue** | Plain code: loop only if the LLM asked for tools **and** `has_budget()` **and** rounds remain. The LLM chooses *what* to look at; code enforces the *limits*. |
-| **tools** | LangGraph's `ToolNode` runs the requested tools, in parallel threads when the LLM asks for several at once. If the budget is gone afterwards, the loop skips the extra LLM turn and goes straight to conclude. |
-| **conclude** | Agent-specific (below). |
+| **agent** | The LLM with the agent's tools **and its answer schema** bound as one more tool (`RisingVerdict` / `Decoding`). It finishes by calling that tool, so the final answer costs no extra LLM call. |
+| **route** | Plain code. The LLM chooses *what* to look at; code enforces the *limits*. |
+| **tools** | LangGraph's `ToolNode` runs the requested tools, in parallel threads when the LLM asks for several at once. |
+| **finish** | Validates the answer tool's arguments with Pydantic. Malformed → force. |
+| **force** | One structured call over a **text transcript** of the conversation (a request containing tool calls must also define the tools, which a structured-output call can't), at low effort. |
 
 Threads and SQLite: one Python `sqlite3` connection must not be used by two threads at
-once. Each agent's tools share **one lock** that guards the database (and shared state)
-only; network calls (web search, Wikipedia, arXiv) run outside it, so independent tools
-really run in parallel.
+once. The tools share **one lock** around DB access; lookups take it only around their own
+DB access, so network calls still run in parallel. Every tool call and (the start of) its
+result is saved in `agent_tool_calls`.
 
-### Investigator (`investigator.py`, `investigator_tools.py`): what does the term mean?
+### Investigator (`investigator.py`, `investigator_tools.py`): is it rising slang?
 
-| Tool | Source | Costs budget |
-|---|---|---|
-| `get_history(term)` | DB: first/last seen, days, accounts, earlier investigation | no |
-| `search_stored_posts(term, kind, limit)` | DB, all collected days; `kind="usage"` or `"questions"`; skips posts already seen | yes |
-| `search_bluesky(term, questions)` | Bluesky via `BudgetGuard` (posts saved to DB) | yes |
-| `get_replies(post_id)` | Bluesky via `BudgetGuard`; X replies refused (no X budget yet) | yes |
+The first message already contains, for free: today's Scout reason, our own history (first
+seen, days the Scout found it) and any earlier verdict.
 
-Conclude → `Investigation` (meaning, usage, example numbers, confidence, evidence note)
-over the numbered list of posts actually read; no posts read → no conclusion. It returns
-its whole **conversation** and the IDs of every post it read (`investigations.evidence_posts`).
-For a re-check it **continues that conversation** with the Verifier's request appended
-(open tool calls are closed first, as the API requires), with the posts it already read
-still counted.
-
-### Verifier (`verifier.py`, `verifier_checks.py`, `verifier_tools.py`)
-
-**Clean context.** Its only input is a `Report`: term, claimed meaning, confidence, the
-evidence post IDs, and the example texts (for the moderation check). It never sees the
-Investigator's messages or reasoning.
-
-**1. Mandatory checks, plain code, always first, no budget used.** A fatal one means an
-immediate reject with no tool calls:
-- `moderation_check`: the word list on the term, the claimed meaning and the example
-  posts. Because an unsafe term must never stay public, the pipeline then **removes** it
-  from `terms`, `term_posts` and `investigations` and records it in `safety_checks`.
-- `account_concentration`: the share of **searched** usage posts (not questions) from the
-  top 3 accounts; fatal above `CONCENTRATION_MAX_TOP3` (0.60). Posts from our curated
-  accounts' timelines (labelled `@handle` by the Collector) are left out: we read ~66 posts
-  a day from each, so they were always the top 3. That bias first made every term look
-  concentrated (67–85%); measured fairly, the viral term is at 36% and the catchphrase at 96%.
-
-**2. Tools, by `VERIFIER_MODE`:** `agent` (the LLM picks tools in the shared loop), `fixed`
-(every tool in a fixed order, early exit at the first fatal check), `none` (accept; the
-baseline for evals).
-
-**The tool registry.** Each tool is one `VerifierTool` entry: name, description, an
-arguments model (always a `why`, which is logged) and a `run` function that returns a
-`Check`. `as_langchain_tools` turns the registry into LangChain tools and wraps every call
-in `run_tool`, which applies the budget, grounding and logging in one place. Adding a tool
-= one registry entry; no agent code changes.
-
-| Tool | Measured value | Fatal / weakening (defaults) | Source |
+| Tool | Question | Source | Budget |
 |---|---|---|---|
-| `web_search` | explainer pages for **this** meaning; earliest date | ≥ 3: fatal; 1–2: weakening | `lookups.web`: one Claude call with Anthropic web search (`web_search_20250305`) on `config/web_domains.txt`; the LLM marks each page same/other meaning; code keeps only real result URLs |
-| `entity_lookup` | best matching product/company/person/model | exact name (Wikipedia qualifiers like "(AI)" ignored): fatal; close: weakening | Wikipedia + Wikidata |
-| `arxiv_search` | papers with the term in title/abstract | ≥ 20: fatal; ≥ 3: weakening | arXiv API (3 s between calls) |
-| `fresh_sample` | new usage posts the Investigator never saw (`exclude` = evidence IDs) | < 5: weakening | stored posts, then Bluesky |
-| `meaning_fit_judge` | share of fresh posts the claimed meaning explains | < 0.5: weakening | small clean-context LLM call labels each post (fits? which sense?); **code computes the share** |
-| ↳ `meaning_consistency` | share of fresh posts using the most common sense | < 0.7: weakening | same call, second check: the judge first lists the distinct senses (1–3; aspects or consequences of one meaning count as one), then numbers each post's sense; code computes the share |
+| `post_history(term, days)` | Used often? Increasing? | `count_term` on X and Bluesky, per day | free |
+| `question_history(term, days)` | Are people asking what it is? | `count_term(questions=True)` + 3 samples | samples |
+| `account_history(term, days, per_day)` | Many different accounts, new ones joining? One group? Spam? | samples per day: accounts, new accounts, top account / top-3 share, brand-new accounts, distinct texts | posts |
+| `get_replies(post_id)` | How do people react? | X or Bluesky | posts |
+| `web_search(term)` | Mainstream? | `lookups.web`: pages, what each says, dates | 1 search |
+| `reference_lookup(term)` | Established word, product/model name, paper jargon? | Wikipedia/Wikidata + arXiv | free |
 
-Why `meaning_consistency` exists, and why the judge lists senses first (two mock-run
-lessons): (1) a claim that honestly lists two meanings "fits" every post (ghost prompt:
-meaning fit 1.0) and was accepted, though people clearly disagree; (2) when the judge
-labelled each post's sense in free text, it split ONE meaning into its aspects
-("same answer, more tokens" / "higher API bill" for yapflation) and disputed a clear term.
-Listing the senses once, from all posts, before assigning them fixed that.
+Every tool's numbers also go into `signals` (no handles): saved with the verdict and shown
+on the website. The answer is a `RisingVerdict`: `rising` / `too_early` / `not_rising`, a
+`kind` (new_slang, established_word, mainstream, product_or_name, jargon, one_group, spam,
+typo...), a reason naming the numbers, a confidence and, for `too_early`, `recheck_in_days`
+(the agent's choice; code turns it into `terms.recheck_on`). The reason is public (the
+"judged" toggle), so it goes through `public_text()`.
 
-**Grounding.** A `Check` has name, measured value, threshold, evidence (URLs, post IDs,
-paper IDs) and effect (`fatal` / `weakening` / `ok`), always computed by code. A check with
-no evidence is discarded (still logged).
+### Decoder (`decoder.py`, `decoder_tools.py`): what does it mean?
 
-**3. Decide.** One structured call over the checks returns a `VerifierDecision` (verdict,
-reason, checks relied on, optional `reinvestigate_request`). Code has the last word
-(`apply_rules`): any fatal check → reject; a reject with no fatal or weakening check →
-disputed; an unreadable decision → disputed.
+| Tool | Use |
+|---|---|
+| `search_posts(term, platform, kind, days_ago)` | X or Bluesky (any past day) or our stored posts; usage or questions |
+| `get_replies(post_id)` | replies often explain a term |
+| `get_account(post_id)` | the author's bio, followers, account age, 3 recent posts: who uses it and in what context |
+| `web_search(term)` | explainer pages (cached from the Investigator's search, so usually free) |
 
-**Budget** (`VerifierBudget`, per term): `VERIFIER_MAX_TOOL_CALLS` (6, reserved atomically
-so parallel calls can't overshoot), `VERIFIER_FRESH_POSTS` (20), `VERIFIER_MAX_COST_USD`
-(0.03, from tokens and searches at the configured prices). When it runs out, tools answer
-"budget exhausted" and the Verifier decides with what it has.
-
-**Logging.** `verifications`: one row per run (mode, verdict, reason, checks, tool calls,
-API calls, tokens, cost, latency). `verifier_tool_calls`: one row per call (tool, why,
-measured value, effect, API calls, tokens, latency).
-
-### The pipeline (`pipeline.py`): a graph whose nodes are whole agents
-
-```
-START → investigate → verify → route ─┬─ accept   → terms.status = accepted  (next: scoring)
-            ▲                         ├─ reject   → discarded (reason saved) / removed if unsafe
-            │                         └─ disputed → watchlist (low confidence)
-            └── reinvestigate_request, re-checks left (REINVESTIGATE_MAX = 1)
-```
-
-A request with no re-checks left, or a re-check that finds nothing, becomes disputed.
-`slangking verify "<term>"` runs the pipeline for one term with a live trace of both
-agents and prints every check, the tools chosen and why, and the cost.
+The answer is a `Decoding`: meaning, usage, who uses it (a group, never a name),
+other senses, example post ids, confidence, evidence note, web sources. Code then keeps
+only examples it really read and sources a tool really returned, scrubs handles, stores the
+example posts and links them to the term. Nothing read → no meaning (it never guesses).
 
 ### Lookups (`lookups.py`)
-
-`VERIFIER_LOOKUPS=mock|live`: the mock versions read `MOCK_WEB_PAGES`, `MOCK_ENTITIES` and
-`MOCK_ARXIV_COUNTS` (mock pages are still judged by a real LLM call); the live ones call
-Anthropic web search, Wikipedia/Wikidata (generic User-Agent, no personal data) and arXiv.
-Results are cached in `lookup_cache` for `LOOKUP_CACHE_DAYS` (7). Web search lessons from
-Stage 5 part 1 still apply: the basic tool version cited real results while the
-dynamic-filtering version once cited a URL "from memory"; some news sites block Anthropic's
-crawler and make the API reject the whole domain list.
+`LOOKUPS=mock|live`. Mock: `MOCK_WEB_PAGES`, `MOCK_ENTITIES`, `MOCK_ARXIV_COUNTS`, plain
+code. Live: one Claude call with Anthropic's basic web search tool (`web_search_20250305`)
+on `config/web_domains.txt`, keeping only URLs that came back from the search;
+Wikipedia/Wikidata (generic User-Agent) and arXiv. Cached in `lookup_cache` for 7 days.
 
 ---
 
-## 7. Data model (SQLite, `db.py`)
+## 7. Publish and the website
+
+**Publish** (`publish.py`, plain code): runs the word list over all public text (meaning,
+usage, who uses it, other senses, evidence note, Scout reason, Investigator reason). A hit
+blocks the term like the safety filter would (logged in `safety_checks`, removed from every
+public table). Dirty example posts and web pages are just left out. Then it saves a
+**snapshot** in `publications` (one row per term per day) and sets the status to
+`published`. This daily list is what the future Lifecycle Manager will add its updates to.
+
+**API** (`api.py`): read-only connection, response models that list exactly which fields
+go out.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/terms` | published terms (latest list first): meaning, confidence, other senses, one example |
+| `GET /api/terms/{term}` | the snapshot: meaning, usage, who uses it, other senses, examples, Scout reason, Investigator verdict, posts / questions per day, account spread, web pages, sources |
+| `GET /api/judged` | terms judged `not_rising` or `too_early`, with the reason and recheck day (behind a toggle) |
+| `GET /api/health` | `{"ok": true, "published": N, "mock": true}` |
+
+**Page** (`web/index.html`): plain HTML + JS, all text via `textContent`, links only for
+http(s) URLs, bar charts for posts and questions per day.
+
+---
+
+## 8. Data model (SQLite, `db.py`)
 
 | Table | Written by | Holds | Public? |
 |---|---|---|---|
-| `posts` | collector, investigator tools | raw posts (incl. author handles) | **no** |
-| `api_usage` | BudgetGuard | one row per source call: posts read, est. cost | no |
-| `llm_calls` | every LLM call | purpose, model, latency, input/output tokens | no |
-| `safety_checks` | safety | every verdict (safe or not), by word list or model | **no** |
-| `terms` | safety node, pipeline | terms that passed safety: first/last seen, scout reason, status (`candidate` / `accepted` / `watchlist` / `discarded`) and reason | yes |
-| `term_posts` | safety, investigator | links term → example posts (word-list clean only) | yes (text only) |
-| `investigations` | investigator | meaning, usage, confidence, evidence note, example post keys, evidence post keys (one row per run, incl. re-checks) | yes (not evidence ids) |
-| `verifications` | verifier | one row per run: mode, verdict, reason, checks (JSON), tool/API calls, tokens, cost, latency | checks yes |
-| `verifier_tool_calls` | verifier | one row per tool call: tool, why, measured value, effect, API calls, tokens, latency | no |
+| `posts` | collector, decoder (example posts) | raw posts (incl. author handles) | **no** |
+| `api_usage` | BudgetGuard | one row per source call | no |
+| `llm_calls` | every LLM call | purpose, model, latency, tokens | no |
+| `safety_checks` | safety, publish | every verdict | **no** |
+| `terms` | safety, investigator, publish | status, first/last seen, Scout reason, status reason, `recheck_on` | via snapshots / judged list |
+| `term_posts` | safety, decoder | term → example posts (word-list clean) | via snapshots |
+| `investigations` | investigator | verdict, kind, reason, confidence, recheck day, signals (JSON) | via snapshots / judged list |
+| `decodings` | decoder | meaning, usage, who uses it, other senses, examples, sources | via snapshots |
+| `agent_tool_calls` | both agents | every tool call, its arguments and the start of its result | no |
+| `publications` | publish | the daily published lists: one public snapshot per term | **yes** |
 | `lookup_cache` | lookups | cached web / entity / arXiv results | no |
 
-- Plain SQL with `?` placeholders and portable features (`ON CONFLICT`, `LOWER() LIKE`),
-  so moving to Postgres is mostly a driver swap.
-- Schema is `CREATE TABLE IF NOT EXISTS`; no migrations yet (local DBs are rebuildable).
-- Mock runs use `data/slangking.mock.db`, real runs `data/slangking.db`, so fake data never
-  mixes with real data.
+Plain SQL, `CREATE TABLE IF NOT EXISTS`, no migrations yet (local DBs are rebuildable).
+Mock runs use `data/slangking.mock.db`. Posts the agents fetch are tagged with their
+community (`investigator` / `decoder`) and never feed the Scout.
 
 ---
 
-## 8. Cost controls
-
-Layers, from outside in:
+## 9. Cost controls
 
 | Layer | Setting / mechanism |
 |---|---|
-| X spend | `X_DAILY_POST_CAP` hard cap in `BudgetGuard`; per-community `daily_post_budget`; `X_COST_PER_POST` for spend estimates; the agents read **no X** for now |
-| Web search | the most expensive item ($10 per 1,000 searches + ~15K tokens): `WEB_MAX_SEARCHES=1`, 7-day cache, mock by default (`VERIFIER_LOOKUPS`) |
-| Verifier | mandatory checks are free and run first (a fatal one stops everything); `VERIFIER_MAX_TOOL_CALLS`, `VERIFIER_FRESH_POSTS`, `VERIFIER_MAX_COST_USD` per term |
-| Re-runs | budgets computed from the usage log, so a second run on the same day reads 0 posts |
-| Model | `claude-haiku-5-5` by default (`gpt-4.1-mini` for OpenAI) |
-| Thinking tokens | Scout, safety and conclude run at `effort: low`; the agent at default |
-| Output format | `json_schema` structured output (about half the tokens of `function_calling` in our test) |
-| Scout input | identical texts sent once; short `[n]` numbers instead of ids |
-| Evidence gate | no investigation or verification (no LLM cost) until `REVIEW_MIN_DAYS` / `REVIEW_MIN_ACCOUNTS` are met |
-| Agents | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `REINVESTIGATE_MAX`, `MAX_REVIEWS_PER_DAY`, only candidates that pass the evidence gate |
-| Visibility | every LLM call's tokens in `llm_calls`; every read in `api_usage`; `slangking usage` |
+| X spend | `X_DAILY_POST_CAP` in `BudgetGuard`; per-community budgets; `X_COST_PER_POST` |
+| Agents per day | `MAX_INVESTIGATIONS_PER_DAY`, `MAX_DECODES_PER_DAY` |
+| Agents per term | Investigator: `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, 1 web search; Decoder: `DECODER_POSTS_PER_TERM`, `DECODER_MAX_ROUNDS` |
+| Final answers | through the answer tool: no separate conclude call (only a forced one if the agent never answers) |
+| Free first | history counts and reference lookups are free; the first message carries our own history |
+| Web search | $10 per 1,000 + tokens: 1 per term, cached 7 days and shared by both agents, mock by default |
+| Mock | no LLM in mock data or mock lookups |
+| Visibility | `llm_calls`, `api_usage`, `slangking usage`, token summary after every command |
 
-Measured on mock data (Haiku 5.5): scout + safety + investigations for 10 days cost about
-**$0.016**; the Verifier costs about **$0.0006 per term in `fixed` mode and $0.002 in `agent`
-mode** (mock lookups; a live web search adds about $0.012); the whole 20-day mock run cost
-about **$0.07**.
+**Measured on mock data** (Haiku 5.5, a fresh 20-day run, 2026-12-01): **$0.113 in total**
+(scout $0.05, investigator $0.05, decoder $0.007, safety $0.002). About 3 LLM calls per
+investigated term and 2 per decoded term; 15 of 20 days needed at most 2 investigations,
+because a judged term is not investigated again (except `too_early` on its recheck day).
 
-**First mode comparison** (`slangking verifier-eval`, 9 mock claims): `fixed` and `agent`
-both got 9/9 verdicts right; `none` accepted all 4 decoys (jargon, mainstream, catchphrase,
-two meanings). On this data the agent's own tool choice added cost (3×) and time (2.5×)
-without changing a verdict, because every case needs every tool. Whether the agent earns its
-cost on real data is a Stage 6 question.
+**First results against the answer key:** all 6 planted rising terms that appeared were
+published (context goblin day 4, yapflation and ghost prompt day 6, agent drip day 7,
+evalbaiting day 9, sloptimize day 16), each first judged `too_early` on its first days.
+Ghost prompt was published with both meanings at confidence 0.5. Every trap was judged
+`not_rising` with the right kind: established acronyms, mainstream (rizz), product
+(quillmesh), model codename (orca-9), paper jargon (sparse grafting), one person
+(tensored), spam (gptcoin), typo. vibe fork (starts day 20) never reached our sample.
+Agent drip fizzles after being published: re-checking published words is the Lifecycle
+Manager's job.
+
+**Lessons from the run:** (1) the Investigator noticed that our mock sample showed more
+uses than the platform counts (impossible) and that curated accounts used terms before they
+existed; the mock was fixed so platform counts are always above the sample. (2) The Decoder
+listed guessed senses ("possibly a broader sense, not seen") and skipped account checks;
+the prompt now forbids guessed senses and asks for 2–3 account checks, and searches return
+at most 10 posts so budget is left for accounts. (3) The Scout sometimes proposed whole
+sentences or kept a `$` (cashtag); the prompt now asks for 1–3 word terms and code strips
+`$` / `#`.
 
 ---
 
-## 9. Safety and privacy
+## 10. Safety and privacy
 
 - **Terms:** word list, then an LLM check; unsafe terms stay only in `safety_checks`.
-- **Example posts:** must pass the word list before being linked or saved as examples.
-- **API:** read-only connection (`mode=ro`); response models list exactly which fields go
-  out; no author handles (counts only); blocked terms are unreachable (404).
-- **Agents:** the Verifier's concentration check returns numbers and post IDs only; author
-  handles never reach an LLM prompt or the API. The moderation check reports where a word
-  matched, never the word.
-- **Web page:** all text inserted with `textContent`, never `innerHTML`, so post text can
-  never run as code (XSS).
+- **Public text:** agents' text goes through `public_text()` (no @mentions, no handles of
+  authors they read); publish checks all of it against the word list again.
+- **Signals:** account statistics are counts and shares only.
+- **API:** read-only, response models, only published snapshots and the judged list.
+- **Web page:** `textContent` only; only http(s) links.
 - **Secrets:** API keys only in `.env` (gitignored); `.env.example` documents every setting.
 
 ---
 
-## 10. The LLM layer (`llm.py`)
+## 11. The LLM layer (`llm.py`)
 
-- `get_chat_model(settings, effort=None)`: Anthropic, OpenAI, or `local` (any
-  OpenAI-compatible server such as Ollama, LM Studio, llama.cpp, via `LLM_BASE_URL`).
-  `effort` is Anthropic-only and ignored elsewhere.
+- `get_chat_model(settings, effort=None)`: Anthropic, OpenAI or `local` (OpenAI-compatible
+  server via `LLM_BASE_URL`). `effort` is Anthropic-only.
 - `ask_structured(llm, Schema, system, user)`: structured output plus token usage and
-  latency, used by scout, safety and conclude.
-- Per-task model override: `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL` (planned: a fine-tuned
-  small model for safety, trained on `safety_checks`).
+  latency (Scout, safety, the forced final answer).
+- `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`: planned fine-tuned small safety model.
 - `temperature` is not configurable: Haiku 5.5 rejects non-default values.
 
 ---
 
-## 11. The mock world (`sources/mock.py`)
+## 12. The mock world (`sources/mock.py`)
 
-Deterministic: the same (platform, day, query) always gives the same posts, so tests are
-stable and any day can be replayed with `--date`.
+Plain code, deterministic: the same (platform, day, query) always gives the same result.
 
-- **Planted rising terms** (context goblin, evalbaiting, sloptimize, vibe fork) start on set
-  days and grow in posts, distinct authors and "what does X mean" questions. Each has a
-  ground-truth `meaning` (the answer key shown by `slangking investigations`).
-- **A fizzler** (agent drip) rises, then dies.
-- **Decoys:** a typo, a fictional brand, one person's catchphrase (with a few friends
-  quoting it), a bot campaign of days-old accounts, an already-mainstream word.
-- **Verifier test cases:** `yapflation` (viral from day 1, expected accept), `orca-9` (a
-  model codename: entity lookup), `sparse grafting` (jargon: arXiv), `ghost prompt` (two
-  competing meanings: disputed), pages about "drip" as fashion (a different meaning that
-  must not count for "agent drip"). Unsafe content is only covered by tests (dummy word
-  list), never by mock data.
-- **Early adopters:** curated accounts use terms 3 days early; Bluesky lags X by 3 days.
-- **Limitation:** few distinct texts (about 116 per day), so batch-size tuning and confidence
-  calibration need real data.
-
----
-
-## 12. Testing
-
-82 tests, no network, under 2 seconds (`uv run pytest`).
-
-- **Fakes instead of LLMs** (`tests/fakes.py`): `FakeLLM` returns canned structured output;
-  `ScriptedAgentLLM` returns scripted tool calls, so the agent loop is tested step by step
-  (budget stop, max rounds, parallel calls, no evidence → no conclusion).
-- **Verifier:** each check's measured value, threshold and effect; checks without evidence
-  discarded; mandatory checks stop everything; code rules (fatal → reject, ungrounded
-  reject → disputed); budget limits (also with parallel calls); agent / fixed / none modes;
-  logging with `why`; a new tool added through the registry only.
-- **Pipeline:** accept / reject / disputed / unsafe-removed routing; one re-check that
-  continues the Investigator's conversation; a second request becomes disputed.
-- **Lookups:** only real search-result URLs count; cache expiry; mock data by date.
-- **End-to-end graph test** on mock data with fakes in the runtime context.
-- **API tests** with FastAPI's `TestClient` on a temporary DB: no blocked terms, no handles,
-  read-only connection.
-- **Regression tests** for real bugs found in real runs (e.g. parallel tool calls on SQLite).
-- Real-LLM checks are commands, not tests: `slangking scout-eval`, `slangking investigate`.
-
-CI (`.github/workflows/ci.yml`): `uv sync --locked`, ruff check + format check, pytest.
+- **Planted terms** grow from a start day in posts, distinct accounts and questions:
+  context goblin, evalbaiting, sloptimize, vibe fork (starts day 20), yapflation (viral
+  from day 1), agent drip (fizzles), ghost prompt (two meanings), orca-9 (a model
+  codename), sparse grafting (paper jargon).
+- **Fixed terms** with flat use: a typo, a product, a mainstream word, one person's
+  catchphrase, a bot campaign, and established acronyms (LGTM, SOTA, RLHF, MoE, yolo run).
+- **History:** `count_term` follows each term's growth curve for any past day; platform
+  totals are always above what our daily sample sees (checked by a script); Bluesky lags
+  X by 3 days.
+- **Accounts:** bios by who uses a term (researchers for jargon, model testers for the
+  codename, a crypto bio for bots, "same lab as tess" for the catchphrase friends).
+- **Replies** on X and Bluesky: explanations (both meanings for ghost prompt), adoption
+  ("stealing this word"), and telling ones for traps ("tess says this every day",
+  "it's a model codename", "*hallucinating").
+- **Web pages, entities, papers** for the traps and established words; planted terms get
+  explainer pages when they go mainstream.
+- Each term carries `expected`: the answer key printed by `investigate`, `investigations`
+  and `published` in mock mode.
 
 ---
 
-## 13. Configuration (`.env`, see `.env.example`)
+## 13. Testing
+
+`uv run pytest`: no network, about 1 second.
+
+- **Fakes** (`tests/fakes.py`): `FakeLLM` (canned structured output), `ScriptedAgentLLM`
+  (scripted tool calls, including the answer tool), `Env` (mock sources and lookups),
+  `seed_decoded`.
+- **Investigator tools on mock data:** growth, one-person and spam patterns, questions,
+  replies on X, lookups with no LLM, no handles in signals.
+- **Agent loop:** answer via tool (no extra call), forced answer when the agent stops,
+  malformed answer, budget used up, no answer leaves the status alone, `too_early` comes
+  back on its day.
+- **Decoder:** examples only from posts read, sources only from real results, handles
+  scrubbed, nothing read → no meaning.
+- **Publish, graph end to end, API** (no handles anywhere, read-only).
+
+---
+
+## 14. Configuration (`.env`, see `.env.example`)
 
 | Group | Settings |
 |---|---|
 | LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
-| Verifier | `VERIFIER_MODE`, `VERIFIER_LOOKUPS`, `VERIFIER_MAX_TOOL_CALLS`, `VERIFIER_FRESH_POSTS`, `VERIFIER_MAX_COST_USD`, `VERIFIER_MAX_ROUNDS`, `REINVESTIGATE_MAX`, `CONCENTRATION_MAX_TOP3`, `WEB_PAGES_FATAL`, `ARXIV_WEAK`, `ARXIV_FATAL`, `FRESH_MIN_POSTS`, `MEANING_FIT_MIN`, `LOOKUP_CACHE_DAYS`, `WEB_MAX_SEARCHES`, `WEB_DOMAINS_PATH`, prices (`LLM_INPUT_USD_PER_MTOK`, `LLM_OUTPUT_USD_PER_MTOK`, `WEB_SEARCH_USD`) |
 | Sources | `USE_MOCK_SOURCES`, `COMMUNITIES_PATH`, `X_DAILY_POST_CAP`, `X_COST_PER_POST`, `BLUESKY_DAILY_POST_CAP` |
 | Scout + safety | `SCOUT_BATCH_SIZE`, `MAX_CANDIDATES_PER_DAY`, `BLOCKLIST_PATH` |
-| Investigator | `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `MAX_REVIEWS_PER_DAY`, `REVIEW_MIN_DAYS`, `REVIEW_MIN_ACCOUNTS` |
+| Investigator | `MAX_INVESTIGATIONS_PER_DAY`, `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `HISTORY_MAX_DAYS` |
+| Decoder | `MAX_DECODES_PER_DAY`, `DECODER_POSTS_PER_TERM`, `DECODER_MAX_ROUNDS` |
+| Lookups | `LOOKUPS`, `LOOKUP_CACHE_DAYS`, `WEB_MAX_SEARCHES`, `WEB_DOMAINS_PATH` |
 | Storage | `DB_PATH` |
 | Tracing | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` |
 
-Communities (accounts, queries, per-community budgets) live in `config/communities.yaml`.
-
 ---
 
-## 14. Commands
+## 15. Commands
 
 | Command | Does |
 |---|---|
 | `slangking daily [--date]` | the whole daily graph |
 | `slangking collect [--date]` / `usage [--date]` | collection only / posts read and cost |
-| `slangking candidates [--date]` | candidate list in the terminal |
-| `slangking investigate "<term>"` | one Investigator run with a step-by-step trace |
-| `slangking verify "<term>" [--mode]` | investigate + verify one term with a live trace, every check, tools chosen and why, cost |
+| `slangking candidates [--date]` | candidates with status and the Scout's reason |
+| `slangking investigate "<term>" [--date]` | one Investigator run, step-by-step trace |
+| `slangking decode "<term>" [--date]` | one Decoder run, step-by-step trace |
+| `slangking investigations [--date]` | the day's verdicts (with the mock answer key) |
+| `slangking published [--date]` | the day's published list |
 | `slangking lookup web\|entity\|arxiv "<term>" [--live]` | one lookup, to check the services |
-| `slangking investigations [--date]` | meanings, confidence and status (with the mock answer key) |
 | `slangking scout-eval [--date] [--batch-size]` | mock only: planted terms found by the Scout |
 | `slangking serve [--port]` | web page + JSON API (docs at `/docs`) |
 | `slangking ping` / `init-db` | check the LLM / create the database |
 
 ---
 
+## History (how the design got here)
+
+1. **Skeptic debate** (commit `cfb4818`): Investigator ⇄ Skeptic for up to 3 rounds.
+   Judging terms on day 1 rejected every real term as "one person's catchphrase".
+2. **Verifier** (commit `6e8b7ba`): a clean-context fact-checker with plain-code mandatory
+   checks, grounded tool checks and fixed thresholds. It worked on mock data, but needed
+   hard-coded rules (an evidence gate, a 60% concentration rule) and its fixed thresholds
+   kept needing corrections (sampling bias, meaning-consistency).
+3. **Investigator + Decoder** (now): split the two questions. Code measures history,
+   spread and questions; the Investigator decides whether a term is rising (or too early,
+   and when to look again); the Decoder only explains rising terms.
+
+---
+
 ## What's not built yet
 
-| Stage | Missing |
+| Part | Missing |
 |---|---|
-| 1 | real X and Bluesky clients (implement `Source`), daily scheduling (cron) |
-| 5 (rest) | scoring (growth, spread, consistency, novelty), watchlist, Hunter, lifecycle (Candidate → Watchlist → Rising → Established / Discarded), lead time |
-| 6 | evals: model comparison, Verifier modes (agent / fixed / none), cost per term, lead time; confidence calibration |
-| 7 | Curator agent for the account list |
-| 8 | MCP server, more communities |
+| Sources | real X and Bluesky clients (implement `Source`), daily scheduling (cron) |
+| Lifecycle Manager | owns the watchlist of published words, checks them on X and Bluesky periodically, adds what it learns to each new published list, discards words that die |
+| Website Manager | decides what the website shows, from the Investigator's and the Lifecycle Manager's context |
+| Improver | reads the Lifecycle Manager's findings and gives each agent tips (what to weigh more) |
+| Evals | model comparison, cost per published term, lead time, confidence calibration |
+| Later | Curator agent for the account list; MCP server, more communities |
 
-Known open items: tune `SCOUT_BATCH_SIZE` on real posts; the Investigator reads no X yet;
-no DB migrations; the web page shows unranked candidates.
+Known open items: tune `SCOUT_BATCH_SIZE` on real posts; name variants by inflection
+("sloptimize" / "sloptimized") are not merged; no DB migrations.

@@ -23,7 +23,7 @@ def _cand(term: str, *texts: str) -> Candidate:
         {"platform": "x", "id": str(i), "author_handle": "a", "text": t}
         for i, t in enumerate(texts)
     ]
-    return Candidate(term, "why", posts)
+    return Candidate(term, "why", posts=posts)
 
 
 def _verdicts(**unsafe: bool):
