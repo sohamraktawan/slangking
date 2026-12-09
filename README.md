@@ -1,5 +1,7 @@
 # 👑 SlangKing
 
+[![CI](https://github.com/sohamraktawan/slangking/actions/workflows/ci.yml/badge.svg)](https://github.com/sohamraktawan/slangking/actions/workflows/ci.yml)
+
 SlangKing reads X and Bluesky every day and flags rising slang terms, so you know them before
 most people do. It tracks each term's lifecycle and drops terms that never take off.
 
@@ -11,7 +13,16 @@ flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md). How the code is bui
 website of published words. Runs on generated mock data until X keys are set up.
 The pipeline is built stage by stage; see "Stages" in the design doc.
 
+## Tech stack
+
+Python 3.12 · [LangGraph](https://github.com/langchain-ai/langgraph) agents ·
+LangChain model interfaces (Anthropic, OpenAI or a local model, one setting) · Pydantic for
+every LLM answer · SQLite · FastAPI + a plain HTML page · LangSmith tracing · pytest + ruff.
+
 ## Setup
+
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). API keys live only in `.env`
+(gitignored); `.env.example` lists every setting.
 
 ```bash
 uv sync
@@ -127,6 +138,22 @@ Set `LLM_MODEL` to override the model. You can also try one without editing `.en
 ```bash
 uv run slangking ping --model claude-sonnet-5-5   # e.g. try a stronger model once
 ```
+
+## Roadmap
+
+| Stage | What | Status |
+|---|---|---|
+| 0 | Repo, model-agnostic LLM layer, SQLite | ✅ |
+| 1 | Collector driven by `config/communities.yaml`, with budget cap | ✅ on mock data; real X / Bluesky clients and daily scheduling still open |
+| 2 | Scout + safety filter | ✅ |
+| 3 | Investigator agent: rising / too early / not rising | ✅ |
+| 4 | FastAPI + web page | ✅ |
+| 5 | Decoder agent + publish | ✅ on mock data; next: Lifecycle Manager, Website Manager, Improver |
+| 6 | Evals and confidence calibration, real numbers in this README | planned |
+| 7 | Curator agent that manages the account list (human approval first) | planned |
+| 8 | MCP server, more communities, memes | later |
+
+Known gap: inflected forms of one word ('sloptimize' / 'sloptimized') are not merged yet.
 
 ## Development
 
