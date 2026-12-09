@@ -1,99 +1,159 @@
 # 👑 SlangKing
 
-**SlangKing reads X every day and flags rising slang terms so you know them before most
-people do. On average it catches a term _N_ days before it goes mainstream.**
+[![CI](https://github.com/sohamraktawan/slangking/actions/workflows/ci.yml/badge.svg)](https://github.com/sohamraktawan/slangking/actions/workflows/ci.yml)
 
-_N_ is measured, not claimed. Every term SlangKing flags is tracked until it crosses the
-mainstream threshold, and `slangking stats` reports the real average lead time and hit rate.
+SlangKing reads X and Bluesky every day and flags rising slang terms, so you know them before
+most people do. It tracks each term's lifecycle and drops terms that never take off.
 
-Built with **LangGraph** (agent orchestration) and **LangChain** (X tool, prompts, structured
-output, model abstraction). The agent can use **Claude** or **OpenAI**, switchable with one env var.
+The headline metric is **lead time**: how many days before a term goes mainstream SlangKing
+flagged it. Full design: [`docs/DESIGN.md`](docs/DESIGN.md). How the code is built:
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-## How it works
+**Status:** Stage 5: Investigator (is it rising?) + Decoder (what does it mean?) + a
+website of published words. Runs on generated mock data until X keys are set up.
+The pipeline is built stage by stage; see "Stages" in the design doc.
 
-```
-START ─┬─> scout ⇄ tools ─> collect ─> extract ─> decode ─┬─> measure ─> detect ─> END
-       │   discovery agent (LLM + X search tool)           │   tracking (X volumes + rules)
-       └──────────────── --no-discover ────────────────────┘
-```
+## Tech stack
 
-**Discover (agentic, LLM):**
-
-| Node | What it does |
-|---|---|
-| `scout` | LLM agent writes X search queries hunting emerging slang and calls the tool |
-| `tools` | LangGraph `ToolNode` running the LangChain `search_x_posts` tool (X API v2 recent search) |
-| `collect` | Merges and de-duplicates posts from every search |
-| `extract` | Structured-output LLM pulls slang terms; already-known terms are skipped |
-| `decode` | Structured-output LLM defines each new term and adds it to the watchlist |
-
-**Track (deterministic, no LLM):**
-
-| Node | What it does |
-|---|---|
-| `measure` | X API v2 **counts** endpoint gives daily post volume per watched term (6 complete days) |
-| `detect` | Classifies each term and records state transitions in SQLite |
-
-**Term lifecycle:** `tracking → rising → mainstream`
-
-- **Rising** 🚩: recent 3-day avg volume ≥ 2× the days before, ≥ 20 posts/day, still below the
-  mainstream line. The first flag date is recorded once and never moves.
-- **Mainstream** 📣: recent avg ≥ 2,000 posts/day. This is final: the term leaves the watchlist.
-- **Lead time** = `mainstream_at − first_flagged`. Terms that are already mainstream when first
-  discovered never count as catches, so the metric can't be inflated.
-
-All thresholds are configurable in `.env`. "Mainstream" is currently measured as X volume.
-Other signals (Google Trends, news mentions) could be added in `detector.py`.
+Python 3.12 · [LangGraph](https://github.com/langchain-ai/langgraph) agents ·
+LangChain model interfaces (Anthropic, OpenAI or a local model, one setting) · Pydantic for
+every LLM answer · SQLite · FastAPI + a plain HTML page · LangSmith tracing · pytest + ruff.
 
 ## Setup
 
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). API keys live only in `.env`
+(gitignored); `.env.example` lists every setting.
+
 ```bash
 uv sync
-cp .env.example .env     # add ANTHROPIC_API_KEY or OPENAI_API_KEY, and X_BEARER_TOKEN
+cp .env.example .env     # set LLM_PROVIDER and the matching API key
+uv run slangking init-db # creates data/slangking.db
+uv run slangking ping    # one test message to the configured LLM
 ```
 
-## Usage
+## Collecting posts
+
+Communities to read live in [`config/communities.yaml`](config/communities.yaml). Each has its
+own daily post budget; adding a community is a config change only.
 
 ```bash
-uv run slangking daily                     # the daily job: discover + measure + flag
-uv run slangking daily --focus gaming      # steer discovery
-uv run slangking daily --no-discover       # re-measure only (no LLM cost)
-uv run slangking rising                    # what's rising right now
-uv run slangking stats                     # average lead time before mainstream
-uv run slangking term "aura farming"       # one term's record
-uv run slangking search '"no cap" lang:en' # test X credentials
+uv run slangking collect                     # read today's posts
+uv run slangking collect --date 2026-11-15   # replay a past day (mock mode)
+uv run slangking usage                       # posts read and estimated cost today
 ```
 
-Run it daily with cron (`crontab -e`):
+Every source call goes through `BudgetGuard` (`src/slangking/budget.py`), which enforces the
+daily caps and logs each call to the `api_usage` table. Running `collect` twice on one day
+reads nothing extra.
 
-```
-0 9 * * * cd /path/to/slangking && /opt/homebrew/bin/uv run slangking daily >> data/daily.log 2>&1
-```
-
-### Try it offline (mock mode)
-
-Mock mode uses sample posts and simulated volumes in a separate DB (`data/slangking.mock.db`),
-and lets you replay dates:
+**Mock mode** (`USE_MOCK_SOURCES=true`, the default) generates deterministic fake data in
+`data/slangking.mock.db` with plain code (no LLM): posts, daily counts, replies, account
+bios and web pages. Invented slang rises day by day, one term fizzles, one has two
+meanings, and there are traps (a typo, a product, a model codename, paper jargon, one
+person's catchphrase, a bot campaign, a mainstream word, established acronyms).
+See `src/slangking/sources/mock.py`. Build a month of history:
 
 ```bash
-uv run slangking daily --mock --date 2026-11-24          # discovery (needs an LLM key)
-for d in 25 26 27 28 29 30; do uv run slangking daily --mock --no-discover --date 2026-11-$d; done
-uv run slangking stats --mock
+for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 ```
 
-### LangGraph Studio
+**Run it daily** with cron (`crontab -e`):
+
+```
+0 9 * * * cd /path/to/slangking && /opt/homebrew/bin/uv run slangking collect >> data/collect.log 2>&1
+```
+
+## The daily pipeline
 
 ```bash
-uvx --from "langgraph-cli[inmem]" langgraph dev
+uv run slangking daily --date 2026-11-10       # the whole graph for one day
+uv run slangking candidates --date 2026-11-10  # candidates, status, the Scout's reason
+uv run slangking investigations --date 2026-11-10   # the Investigator's verdicts
+uv run slangking published --date 2026-11-10   # the published word list
+uv run slangking investigate "context goblin" --date 2026-11-10  # one term, traced
+uv run slangking decode "ghost prompt" --date 2026-11-10         # one term, traced
+uv run slangking scout-eval --date 2026-11-10  # mock only: planted terms found by the Scout
+uv run slangking lookup web rizz --live        # one real lookup (web search is paid)
 ```
 
-## X API notes
+```
+START -> collect -> scout -> safety -> investigate -> decode -> publish -> END   (graph.py)
+```
 
-- Discovery uses `GET /2/tweets/search/recent`. Tracking uses `GET /2/tweets/counts/recent`.
-  Check that your X developer access level includes **both** endpoints.
-- Both only reach back 7 days, so SlangKing builds its own history by running daily.
-- Each daily run makes up to `MAX_TRACKED_TERMS` counts calls. Rate limits (429) stop
-  measurement early without failing the run.
+- **collect** (plain code): see above.
+- **scout** (one LLM step, not an agent): lists every possible candidate (unusual, unknown,
+  repeated or asked-about words; acronyms and product names too). Its reason starts with
+  counts made by code: "seen in 14 posts by 11 accounts today, 3 asking what it means".
+- **safety** (word list + one LLM call per day): drops sexual content, slurs and hate
+  terms. Every decision is stored in `safety_checks` (future training data for a fine-tuned
+  safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
+- **investigate** (agent): *is it rising slang?* Tools measure the word's history on X and
+  Bluesky (posts per day, accounts per day and new ones joining, one-person and spam
+  patterns, people asking what it means), replies, the web and Wikipedia/arXiv. No
+  hard-coded thresholds: the agent decides **rising**, **too_early** (and when to look
+  again) or **not_rising** (and what it is instead).
+- **decode** (agent): *what does it mean?* Reads posts, replies, the bios of people who use
+  it and the web; gives meaning, usage, who uses it, other meanings and a confidence.
+- **publish** (plain code): word-list check on everything public, then a snapshot of all
+  the context in the day's published list.
+
+Both agents run one hand-built LangGraph loop (`agent_loop.py`) and give their final answer
+as a tool call, so no extra LLM call is needed. Every LLM call's tokens are logged to
+`llm_calls`, every tool call to `agent_tool_calls`.
+
+The word list in `config/blocklist.txt` is the English list from
+[LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
+(CC-BY-4.0).
+
+## Web page
+
+```bash
+uv run slangking serve            # http://localhost:8000, API docs at /docs
+```
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/terms` | published terms: meaning, confidence, other meanings, one example |
+| `GET /api/terms/{term}` | everything collected: usage, who uses it, examples, the Investigator's verdict, posts / questions per day, account spread, web pages |
+| `GET /api/judged` | terms judged not rising or too early, with the reason (behind a toggle) |
+| `GET /api/health` | `{"ok": true, "published": N, "mock": true}` |
+
+The API opens SQLite read-only and serves only published snapshots (which passed the word
+list) and the judged list. No author handles anywhere. The page inserts all text with
+`textContent`, so post text can never run as code.
+
+## Switching models
+
+All LLM access goes through `get_chat_model()` in `src/slangking/llm.py`. Agent code never
+names a provider, so switching is one setting in `.env`:
+
+| `LLM_PROVIDER` | Needs | Default model |
+|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
+| `openai` | `OPENAI_API_KEY` | `gpt-4.1-mini` |
+| `local` | an OpenAI-compatible server at `LLM_BASE_URL` (Ollama by default) | `llama3.2` |
+
+Set `LLM_MODEL` to override the model. You can also try one without editing `.env`:
+
+```bash
+uv run slangking ping --model claude-sonnet-5-5   # e.g. try a stronger model once
+```
+
+## Roadmap
+
+| Stage | What | Status |
+|---|---|---|
+| 0 | Repo, model-agnostic LLM layer, SQLite | ✅ |
+| 1 | Collector driven by `config/communities.yaml`, with budget cap | ✅ on mock data; real X / Bluesky clients and daily scheduling still open |
+| 2 | Scout + safety filter | ✅ |
+| 3 | Investigator agent: rising / too early / not rising | ✅ |
+| 4 | FastAPI + web page | ✅ |
+| 5 | Decoder agent + publish | ✅ on mock data; next: Lifecycle Manager, Website Manager, Improver |
+| 6 | Evals and confidence calibration, real numbers in this README | planned |
+| 7 | Curator agent that manages the account list (human approval first) | planned |
+| 8 | MCP server, more communities, memes | later |
+
+Known gap: inflected forms of one word ('sloptimize' / 'sloptimized') are not merged yet.
 
 ## Development
 
@@ -104,15 +164,27 @@ uv run ruff check . && uv run ruff format .
 
 ```
 src/slangking/
-├── config.py        # pydantic-settings, reads .env
-├── llm.py           # Claude/OpenAI via LangChain init_chat_model
-├── schemas.py       # Post, DecodedSlang, TermStatus, TermSignal, LeadTimeStats
-├── prompts.py       # LangChain prompt templates
-├── detector.py      # pure trend logic + lead-time stats
-├── store.py         # SQLite: terms, daily_counts, runs
-├── tools/x_api.py   # X API client, LangChain search tool, volume counter
-├── tools/mock.py    # offline posts + simulated volumes
-├── graph/           # LangGraph state, nodes, builder
-├── studio.py        # graph export for langgraph.json
-└── cli.py           # Typer CLI
+├── config.py       # settings from .env (pydantic-settings)
+├── llm.py          # the only file that knows about LLM providers
+├── db.py           # SQLite connection, schema and queries
+├── communities.py  # loads config/communities.yaml
+├── sources/        # Post model + Source interface; mock.py = fake posts
+├── budget.py       # BudgetGuard: daily caps + usage log for every source call
+├── collector.py    # daily collection (plain code, no LLM)
+├── schemas.py      # Pydantic shapes the LLM must answer in
+├── prompts.py      # system prompts
+├── scout.py        # Scout: finds candidate terms (one LLM step)
+├── safety.py       # word list + LLM safety check
+├── agent_loop.py          # the hand-built LangGraph agent loop both agents use
+├── investigator.py        # Investigator agent: is it rising?
+├── investigator_tools.py  # its tools: history, accounts, questions, replies, web, reference
+├── decoder.py             # Decoder agent: what does it mean?
+├── decoder_tools.py       # its tools: posts, replies, accounts, web
+├── publish.py             # publish: word-list check + daily snapshot
+├── lookups.py             # web search, Wikipedia/Wikidata, arXiv: mock + live, cached
+├── graph.py        # the daily LangGraph graph
+├── api.py          # FastAPI: read-only JSON API + serves the page
+├── web/index.html  # the web page (plain HTML + JS)
+└── cli.py          # init-db, ping, collect, usage, daily, candidates, scout-eval,
+                    #   investigate, decode, investigations, published, lookup, serve
 ```

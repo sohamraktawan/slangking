@@ -1,0 +1,30 @@
+# Communities SlangKing reads every day. Adding a community = adding an entry here.
+#
+# x_accounts:       handles whose recent posts we read (without the @)
+# x_queries:        X search queries (check syntax against your X API access level)
+# bluesky_queries:  Bluesky search queries
+# daily_post_budget: max posts read per day for this community, across all sources
+
+communities:
+  ai_twitter:
+    # Placeholders until real handles are added by hand (the mock source accepts any handle).
+    x_accounts:
+      - mock_ml_researcher
+      - mock_ai_founder
+      - mock_infra_engineer
+      - mock_ai_memes
+      - mock_evals_nerd
+    x_queries:
+      - '(LLM OR "language model" OR "AI agents") lang:en -is:retweet'
+      - '(prompt OR evals OR benchmark) lang:en -is:retweet'
+    bluesky_queries:
+      - LLM
+      - AI agents
+    daily_post_budget: 600
+
+  general_confusion:
+    x_queries:
+      - '"what does" "mean" lang:en -is:retweet'
+      - '"why is everyone saying" lang:en -is:retweet'
+      - '"who started saying" lang:en -is:retweet'
+    daily_post_budget: 400

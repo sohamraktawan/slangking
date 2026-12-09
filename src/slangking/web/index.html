@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SlangKing</title>
+<style>
+  :root {
+    --bg: #fafaf9; --card: #ffffff; --text: #1c1917; --muted: #78716c;
+    --line: #e7e5e4; --accent: #7c3aed; --accent-soft: #ede9fe;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1c1917; --card: #292524; --text: #f5f5f4; --muted: #a8a29e;
+      --line: #44403c; --accent: #a78bfa; --accent-soft: #3b2f5e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { margin: 0; font-size: 28px; }
+  .subtitle { color: var(--muted); margin: 4px 0 20px; }
+  .badge {
+    display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); vertical-align: middle; margin-left: 8px;
+  }
+  input[type=search] {
+    width: 100%; padding: 10px 14px; font: inherit; color: inherit; background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; margin-bottom: 16px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 12px; cursor: pointer;
+  }
+  .card:hover { border-color: var(--accent); }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  .term { font-size: 20px; font-weight: 600; }
+  .conf { font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .bar { display: inline-block; width: 60px; height: 6px; border-radius: 3px;
+         background: var(--line); vertical-align: middle; margin-left: 6px; overflow: hidden; }
+  .bar > span { display: block; height: 100%; background: var(--accent); }
+  .meaning { margin: 6px 0; }
+  .meta { font-size: 13px; color: var(--muted); }
+  .example { font-size: 14px; color: var(--muted); border-left: 3px solid var(--line);
+             padding-left: 10px; margin: 8px 0 0; }
+  .detail { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .detail h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em;
+               color: var(--muted); margin: 12px 0 4px; }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 70px; }
+  .chart > div { flex: 1; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 2px; }
+  .chart-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 40px 0; }
+  .pill { font-size: 12px; padding: 1px 8px; border-radius: 99px; margin-left: 8px;
+          font-weight: 500; vertical-align: middle; background: var(--line); color: var(--muted); }
+  .two { background: #fef3c7; color: #92400e; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.data td, table.data th { border-top: 1px solid var(--line); padding: 3px 6px;
+                                 text-align: left; vertical-align: top; }
+  table.data th { color: var(--muted); font-weight: 500; }
+  .judged { opacity: .75; }
+  .toggle { background: none; border: none; color: var(--accent); font: inherit;
+            cursor: pointer; padding: 8px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SlangKing <span id="mode" class="badge" hidden>mock data</span></h1>
+  <p class="subtitle">Rising slang from AI Twitter and Bluesky, with what it means. An
+     Investigator agent checks each word's history (posts, accounts, questions, the web) and
+     decides whether it is rising; a Decoder agent works out the meaning.</p>
+  <input id="search" type="search" placeholder="Search terms or meanings…">
+  <div id="list"></div>
+  <button id="toggle" class="toggle" hidden></button>
+  <div id="judged"></div>
+</main>
+
+<script>
+// All text is inserted with textContent, never innerHTML: post texts come from
+// strangers on the internet, and textContent can't run code they contain.
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function pct(x) { return `${Math.round(x * 100)}%`; }
+
+function confidenceView(confidence) {
+  const wrap = el("span", "conf", `confidence ${pct(confidence)}`);
+  const bar = el("span", "bar");
+  const fill = el("span");
+  fill.style.width = pct(confidence);
+  bar.append(fill);
+  wrap.append(bar);
+  return wrap;
+}
+
+// Only http(s) links become clickable; anything else stays plain text.
+function linkNode(url, label) {
+  if (!/^https?:\/\//.test(url)) return el("span", null, label || url);
+  const a = el("a", null, label || url);
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+
+function section(box, title, ...nodes) {
+  box.append(el("h3", null, title), ...nodes);
+}
+
+function table(headers, rows) {
+  const t = el("table", "data");
+  const head = document.createElement("tr");
+  headers.forEach((h) => head.append(el("th", null, h)));
+  t.append(head);
+  for (const cells of rows) {
+    const tr = document.createElement("tr");
+    cells.forEach((c) => tr.append(c instanceof Node ? wrapTd(c) : el("td", null, String(c))));
+    t.append(tr);
+  }
+  return t;
+}
+
+function wrapTd(node) { const td = el("td"); td.append(node); return td; }
+
+function barChart(values, labels) {
+  const max = Math.max(1, ...values);
+  const chart = el("div", "chart");
+  values.forEach((v, i) => {
+    const bar = el("div");
+    bar.style.height = `${(v / max) * 100}%`;
+    bar.title = `${labels[i]}: ${v}`;
+    chart.append(bar);
+  });
+  const axis = el("div", "chart-labels");
+  axis.append(el("span", null, labels[0]), el("span", null, labels[labels.length - 1]));
+  return [chart, axis];
+}
+
+function card(t) {
+  const node = el("div", "card");
+  const head = el("div", "row");
+  const name = el("span", "term", t.term);
+  if (t.other_senses.length) name.append(el("span", "pill two", "several meanings"));
+  head.append(name, confidenceView(t.confidence));
+  node.append(head, el("p", "meaning", t.meaning));
+  node.append(el("div", "meta", `published ${t.published_on} · first seen ${t.first_seen}`));
+  if (t.example) node.append(el("p", "example", t.example));
+  node.addEventListener("click", () => toggleDetail(node, t.term));
+  return node;
+}
+
+async function toggleDetail(node, term) {
+  const open = node.querySelector(".detail");
+  if (open) { open.remove(); return; }
+  const res = await fetch(`/api/terms/${encodeURIComponent(term)}`);
+  if (!res.ok) return;
+  const d = await res.json();
+  const s = d.signals;
+  const box = el("div", "detail");
+  box.addEventListener("click", (e) => e.stopPropagation());  // clicks inside keep it open
+
+  section(box, "How it's used", el("p", null, d.usage));
+  if (d.who_uses_it) section(box, "Who uses it", el("p", null, d.who_uses_it));
+  if (d.other_senses.length) {
+    section(box, "Other meanings people use", ...d.other_senses.map((m) => el("p", "meta", `• ${m}`)));
+  }
+  if (d.examples.length) section(box, "Example posts", ...d.examples.map((x) => el("p", "example", x)));
+
+  const inv = d.investigation;
+  section(box, "Why it's rising",
+    el("p", null, inv.reason),
+    el("p", "meta", `Investigator, ${inv.day}: ${inv.verdict} (${inv.kind.replaceAll("_", " ")}), ` +
+                    `confidence ${pct(inv.confidence)}`),
+    el("p", "meta", `Scout: ${d.scout_reason}`));
+
+  if (s.posts_per_day.length) {
+    section(box, "Posts per day (X + Bluesky)",
+      ...barChart(s.posts_per_day.map((p) => p.x + p.bluesky), s.posts_per_day.map((p) => p.day)));
+  }
+  if (s.questions_per_day.length) {
+    section(box, "People asking what it means, per day",
+      ...barChart(s.questions_per_day.map((p) => p.count), s.questions_per_day.map((p) => p.day)));
+  }
+  if (s.accounts) {
+    const a = s.accounts;
+    section(box, "Who is using it (sampled posts)",
+      table(["day", "posts", "accounts", "new to the term"],
+            a.days.map((r) => [r.day, r.sampled, r.accounts, r.new])),
+      el("p", "meta", `${a.accounts} accounts in ${a.posts} posts; top account wrote ` +
+                      `${pct(a.top_account_share)}, top 3 wrote ${pct(a.top3_share)}; ` +
+                      `${pct(a.new_account_share)} from brand-new accounts.`));
+  }
+  if (s.web_pages.length) {
+    section(box, "On the web",
+      table(["date", "page", "says"],
+            s.web_pages.map((p) => [p.date || "-", linkNode(p.url, p.title || p.url), p.says])));
+  }
+  if (s.reference) {
+    const r = s.reference;
+    section(box, "Reference lookups",
+      el("p", "meta", `${r.entries.length} Wikipedia/Wikidata entries, ${r.papers} arXiv papers.`));
+  }
+  if (d.sources.length) section(box, "Sources the Decoder used", ...d.sources.map((u) => wrapP(linkNode(u))));
+  section(box, "Evidence", el("p", "meta", d.evidence_note));
+  node.append(box);
+}
+
+function wrapP(node) { const p = el("p", "meta"); p.append(node); return p; }
+
+function judgedCard(t) {
+  const node = el("div", "card judged");
+  const head = el("div", "row");
+  const name = el("span", "term", t.term);
+  const label = t.status === "too_early" ? `too early · look again ${t.recheck_on}` : "not rising";
+  name.append(el("span", "pill", label));
+  head.append(name, el("span", "conf", t.kind.replaceAll("_", " ")));
+  node.append(head, el("p", "meta", t.reason), el("div", "meta", `judged ${t.day}`));
+  return node;
+}
+
+let terms = [];
+let judged = [];
+let showJudged = false;
+
+function render() {
+  const q = document.getElementById("search").value.trim().toLowerCase();
+  const hit = (t) => t.term.includes(q) || (t.meaning || t.reason || "").toLowerCase().includes(q);
+  const shown = terms.filter(hit);
+  const list = document.getElementById("list");
+  list.replaceChildren(...shown.map(card));
+  if (!shown.length) list.append(el("p", "empty", terms.length ? "No matches." : "Nothing published yet."));
+
+  const others = judged.filter(hit);
+  const toggle = document.getElementById("toggle");
+  toggle.hidden = !judged.length;
+  toggle.textContent = `${showJudged ? "Hide" : "Show"} terms judged not rising or too early (${others.length})`;
+  document.getElementById("judged").replaceChildren(...(showJudged ? others.map(judgedCard) : []));
+}
+
+async function main() {
+  const health = await (await fetch("/api/health")).json();
+  document.getElementById("mode").hidden = !health.mock;
+  [terms, judged] = await Promise.all([
+    fetch("/api/terms").then((r) => r.json()),
+    fetch("/api/judged").then((r) => r.json()),
+  ]);
+  render();
+  document.getElementById("search").addEventListener("input", render);
+  document.getElementById("toggle").addEventListener("click", () => {
+    showJudged = !showJudged;
+    render();
+  });
+}
+
+main();
+</script>
+</body>
+</html>

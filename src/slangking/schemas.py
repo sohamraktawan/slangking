@@ -1,88 +1,87 @@
-"""Domain models shared across the app."""
+"""Pydantic models for LLM answers. The model must reply in exactly these shapes.
 
-from datetime import date
-from enum import StrEnum
+The Field descriptions are sent to the model as part of the schema, so they double as
+instructions.
+"""
+
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-
-class Post(BaseModel):
-    id: str
-    text: str
-    author_id: str | None = None
-    created_at: str | None = None
-    lang: str | None = None
-    likes: int = 0
-    reposts: int = 0
-    replies: int = 0
-    quotes: int = 0
+ScoutSignal = Literal["unusual", "unknown", "repeated", "asked_about"]
 
 
-class TermStatus(StrEnum):
-    TRACKING = "tracking"  # known, not (or no longer) accelerating
-    RISING = "rising"  # accelerating but still niche: the early-warning flag
-    MAINSTREAM = "mainstream"  # crossed the mainstream volume threshold (terminal)
+class ScoutTerm(BaseModel):
+    term: str = Field(description="The term exactly as it appears in the posts.")
+    signals: list[ScoutSignal] = Field(
+        description="Why it stands out: unusual (odd word or use), unknown (you don't know"
+        " it), repeated (in several posts), asked_about (people ask what it means)."
+    )
+    why: str = Field(description="One short sentence: what makes it a candidate.")
+    post_numbers: list[int] = Field(description="Numbers of the posts that use the term.")
 
 
-# --- LLM structured outputs ---
+class ScoutOutput(BaseModel):
+    terms: list[ScoutTerm]
 
 
-class SlangCandidate(BaseModel):
-    term: str = Field(description="The slang word or phrase, normalized to lowercase.")
-    post_ids: list[str] = Field(description="IDs of the posts where this term appears.")
-
-
-class CandidateList(BaseModel):
-    candidates: list[SlangCandidate]
-
-
-class DecodedSlang(BaseModel):
+class SafetyVerdict(BaseModel):
     term: str
-    meaning: str = Field(description="Plain-English definition as used in these posts.")
-    part_of_speech: str
-    vibe: Literal["positive", "negative", "neutral", "ironic"]
-    origin: str | None = Field(default=None, description="Likely origin, if known.")
-    example: str = Field(description="A short example sentence using the term.")
-    confidence: float = Field(ge=0, le=1, description="Confidence that the meaning is correct.")
+    unsafe: bool
+    category: Literal["none", "sexual", "slur", "hate", "other"]
+    reason: str = Field(description="One short sentence.")
 
 
-class DecodedList(BaseModel):
-    items: list[DecodedSlang]
+class SafetyOutput(BaseModel):
+    verdicts: list[SafetyVerdict]
 
 
-# --- Pipeline output ---
+class RisingVerdict(BaseModel):
+    """The Investigator's answer: is this a rising slang term?"""
+
+    verdict: Literal["rising", "too_early", "not_rising"] = Field(
+        description="rising: new slang that is spreading. too_early: maybe, but too little"
+        " history to tell yet. not_rising: not rising slang (see kind)."
+    )
+    kind: Literal[
+        "new_slang", "new_meaning", "established_word", "mainstream", "product_or_name",
+        "jargon", "one_group", "spam", "typo", "other",
+    ] = Field(description="What the term is.")  # fmt: skip
+    reason: str = Field(description="2-3 sentences naming the numbers your verdict rests on.")
+    confidence: float = Field(ge=0, le=1, description="0-1: how sure you are.")
+    recheck_in_days: int = Field(
+        default=0, ge=0, le=14, description="For too_early: when to look again (1-14 days)."
+    )
 
 
-class TermSignal(BaseModel):
-    """A term's trend reading for one daily run."""
+class Decoding(BaseModel):
+    """The Decoder's answer: what the term means."""
 
-    term: str
-    status: TermStatus
-    growth: float
-    recent_volume: float
-    newly_flagged: bool = False
-    newly_mainstream: bool = False
+    meaning: str = Field(description="What the term means, in one or two plain sentences.")
+    usage: str = Field(description="How it is used: part of speech and tone. One sentence.")
+    who_uses_it: str = Field(
+        description="What kind of people use it, from their bios, as a group (e.g. 'ML"
+        " engineers'). Never a name or @handle."
+    )
+    other_senses: list[str] = Field(
+        default=[], description="Other meanings people use it with, if posts disagree."
+    )
+    example_ids: list[str] = Field(
+        description="Ids (like 'x:abc123') of the 2-3 posts that best show the meaning."
+    )
+    confidence: float = Field(
+        ge=0, le=1, description="0-1: how clear and consistent the evidence is."
+    )
+    evidence_note: str = Field(description="One sentence: what evidence this is based on.")
+    sources: list[str] = Field(default=[], description="URLs of web pages you relied on.")
 
 
-class LeadTimeStats(BaseModel):
-    flagged: int  # terms SlangKing ever flagged as rising
-    went_mainstream: int  # of those, how many later crossed the mainstream threshold
-    avg_lead_days: float | None
-    median_lead_days: float | None
-
-    @property
-    def hit_rate(self) -> float | None:
-        return self.went_mainstream / self.flagged if self.flagged else None
+class WebPage(BaseModel):
+    url: str
+    title: str = ""
+    says: str = Field(default="", description="What the page says the term means. One line.")
+    date: str | None = Field(default=None, description="Publication date YYYY-MM-DD, if shown.")
 
 
-class TermRecord(BaseModel):
-    term: str
-    meaning: str | None
-    vibe: str | None
-    status: TermStatus
-    first_seen: date
-    first_flagged: date | None
-    mainstream_at: date | None
-    last_growth: float | None
-    last_volume: float | None
+class WebPages(BaseModel):
+    pages: list[WebPage]

@@ -1,0 +1,26 @@
+# Credible sources for live web_search (lookups.py, used by both agents). One domain per line, # = comment.
+# Mainstream = a dictionary entry or a news explainer. Urban Dictionary / Know Your Meme
+# alone only count as an "early sign" (anyone can add an entry).
+#
+# Some sites block Anthropic's web crawler and are rejected by the API
+# (checked 2026-12-01): bbc.com, theguardian.com, nytimes.com, theverge.com, wired.com,
+# vox.com, theatlantic.com, businessinsider.com, usatoday.com. If one of the domains
+# below starts blocking too, the checker drops it for that run and warns.
+
+# Dictionaries
+merriam-webster.com
+dictionary.com
+cambridge.org
+collinsdictionary.com
+wiktionary.org
+
+# Community references (early signs only)
+urbandictionary.com
+knowyourmeme.com
+
+# News and explainers
+washingtonpost.com
+npr.org
+cnn.com
+today.com
+techcrunch.com

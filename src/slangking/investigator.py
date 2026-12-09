@@ -1,0 +1,101 @@
+"""Investigator: decides whether a candidate term is RISING SLANG.
+
+It runs the shared agent loop (agent_loop.py) with its own tools (investigator_tools.py):
+the term's history on X and Bluesky (posts per day, accounts, questions), replies, the web
+and reference lookups. Code measures; the agent decides: rising, too_early (look again
+in N days, its choice) or not_rising (with what the term is instead).
+"""
+
+import re
+import sqlite3
+import threading
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+
+from slangking import db
+from slangking.agent_loop import Models, build_agent_loop, run_loop, tool_call_log
+from slangking.budget import BudgetGuard
+from slangking.config import Settings
+from slangking.investigator_tools import Probe, make_tools
+from slangking.lookups import Lookups
+from slangking.prompts import INVESTIGATOR_PROMPT
+from slangking.safety import public_text
+from slangking.schemas import RisingVerdict
+
+
+def investigate(
+    conn: sqlite3.Connection,
+    term: str,
+    day: date,
+    models: Models,
+    x: BudgetGuard,
+    bluesky: BudgetGuard,
+    lookups: Lookups,
+    lock: threading.Lock,  # the same lock `lookups` uses
+    settings: Settings,
+    blocklist: re.Pattern,
+    on_step: Callable[[str, dict], None] | None = None,
+) -> RisingVerdict | None:
+    """Investigate one term, save the verdict and set the term's status. None = no answer."""
+    probe = Probe(posts_left=settings.investigator_posts_per_term)
+    graph = build_agent_loop(
+        conn,
+        models,
+        make_tools(x, bluesky, lookups, day, probe, settings.history_max_days, lock),
+        RisingVerdict,
+        lambda: probe.posts_left > 0,
+        settings.investigator_max_rounds,
+        INVESTIGATOR_PROMPT,
+        "investigator",
+    )
+    final = run_loop(graph, term, first_message(conn, term, day, settings), on_step)
+    db.save_tool_calls(conn, "investigator", term, day, tool_call_log(final["messages"]))
+
+    verdict: RisingVerdict | None = final["answer"]
+    if verdict is None:
+        return None  # status stays as it was; it can be tried again another day
+    # The reason is shown on the website (judged terms): no handles, nothing from the word list.
+    handles = {p.author_handle.removesuffix(".bsky.social") for p in probe.seen.values()}
+    verdict.reason = public_text(verdict.reason, handles, blocklist)
+    recheck = None
+    if verdict.verdict == "too_early":  # the agent chose when; tomorrow if it didn't say
+        recheck = day + timedelta(days=max(1, verdict.recheck_in_days))
+    db.save_investigation(
+        conn,
+        term=term,
+        day=day,
+        verdict=verdict.verdict,
+        kind=verdict.kind,
+        reason=verdict.reason,
+        confidence=verdict.confidence,
+        recheck_on=recheck,
+        signals=probe.signals,
+        tool_rounds=final["rounds"],
+        model=models.name,
+        created_at=datetime.now(UTC).isoformat(),
+    )
+    db.set_status(conn, term, verdict.verdict, verdict.reason, day, recheck)  # status = verdict
+    return verdict
+
+
+def first_message(conn: sqlite3.Connection, term: str, day: date, s: Settings) -> str:
+    """What we already know, for free, so the agent doesn't spend a tool round on it."""
+    row = db.term_row(conn, term) or {}
+    lines = [f'Term: "{term}". Today is {day}.']
+    if row:
+        lines.append(f"Scout today: {row['scout_reason']}")
+        lines.append(
+            f"In our daily sample: first seen {row['first_seen']}, found by the Scout on "
+            f"{db.scout_days(conn, term)} days."
+        )
+    earlier = db.latest_investigation(conn, term)
+    if earlier:
+        lines.append(
+            f"Your earlier verdict ({earlier['day']}): {earlier['verdict']} "
+            f"({earlier['kind']}). {earlier['reason']}"
+        )
+    lines.append(
+        f"Budget: {s.investigator_posts_per_term} sampled posts, 1 web search, at most "
+        f"{s.investigator_max_rounds} turns. Tools look back at most {s.history_max_days} days."
+    )
+    return "\n".join(lines)
