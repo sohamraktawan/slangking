@@ -26,7 +26,7 @@ from langchain_core.language_models import BaseChatModel
 from slangking import db
 from slangking.prompts import WEB_SEARCH_PROMPT
 from slangking.schemas import WebPage, WebPages
-from slangking.sources.mock import MOCK_ENTITIES, mock_arxiv, mock_web_pages
+from slangking.sources.mock import MOCK_ENTITIES, mock_arxiv, mock_trends, mock_web_pages
 
 WEB_SEARCH_TOOL = "web_search_20250305"
 USER_AGENT = "SlangKing/0.1 (slang research project)"  # Wikimedia asks for a UA; no personal data
@@ -203,15 +203,33 @@ class LiveArxiv:
         return {"total": total, "papers": papers}, Usage(api_calls=1)
 
 
+# --- Google Trends: how much people search for it -----------------------------------------
+
+
+class MockTrends:
+    def score(self, term: str, day: date) -> tuple[int | None, str]:
+        return mock_trends(term, day), "mock search interest, 0-100"
+
+
+class LiveTrends:
+    """No official Google Trends API exists; a provider is chosen later. Until then the
+    agent is told the score is not available and can use web_search instead."""
+
+    def score(self, term: str, day: date) -> tuple[int | None, str]:
+        return None, "no Google Trends provider configured yet"
+
+
 # --- the facade the agents use (with the cache) ----------------------------------------------
 
 
 class Lookups:
     """All lookups in one place, cached in `lookup_cache` for `cache_days`."""
 
-    def __init__(self, conn, web, entities, arxiv, cache_days: int, db_lock: threading.Lock):
+    def __init__(self, conn, web, entities, arxiv, cache_days: int, db_lock: threading.Lock,
+                 trends=None):  # fmt: skip
         self.conn, self.web_client, self.entities, self.arxiv_client = conn, web, entities, arxiv
         self.cache_days, self.db_lock = cache_days, db_lock
+        self.trends_client = trends or LiveTrends()
 
     def web(self, term: str, day: date) -> WebResult:
         def fetch():
@@ -226,6 +244,11 @@ class Lookups:
 
     def arxiv(self, term: str, day: date) -> tuple[dict, Usage]:
         return self._cached("arxiv", term, day, lambda: self.arxiv_client.search(term))
+
+    def trends(self, term: str, day: date) -> tuple[int | None, str]:
+        """Search interest 0-100 on `day`, or None if not available. Not cached: it is free
+        (mock) or not available (live)."""
+        return self.trends_client.score(term, day)
 
     def _cached(self, kind: str, query: str, day: date, fetch: Callable):
         with self.db_lock:
@@ -248,7 +271,8 @@ def make_lookups(
     db_lock: threading.Lock,
 ) -> Lookups:
     if mode == "mock":
-        return Lookups(conn, MockWeb(), MockEntities(), MockArxiv(), cache_days, db_lock)
+        return Lookups(conn, MockWeb(), MockEntities(), MockArxiv(), cache_days, db_lock,
+                       MockTrends())  # fmt: skip
     live_web = LiveWeb(web_llm, web_domains, max_searches)
     return Lookups(conn, live_web, LiveEntities(), LiveArxiv(), cache_days, db_lock)
 

@@ -1,9 +1,10 @@
 """Investigator: decides whether a candidate term is RISING SLANG.
 
 It runs the shared agent loop (agent_loop.py) with its own tools (investigator_tools.py):
-the term's history on X and Bluesky (posts per day, accounts, questions), replies, the web
-and reference lookups. Code measures; the agent decides: rising, too_early (look again
-in N days, its choice) or not_rising (with what the term is instead).
+the term's history on X and Bluesky (posts per day, accounts, questions), replies, the web,
+search interest and reference lookups. Its checklist (config/checklists/) guides which tools
+it calls; its answer has one field per checklist item. Code measures; the agent decides:
+rising, too_early (look again in N days, its choice) or not_rising (what it is instead).
 """
 
 import re
@@ -12,15 +13,25 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
+from pydantic import BaseModel
+
 from slangking import db
 from slangking.agent_loop import Models, build_agent_loop, run_loop, tool_call_log
 from slangking.budget import BudgetGuard
+from slangking.checklists import Checklist, answer_model, fields_of, render
 from slangking.config import Settings
 from slangking.investigator_tools import Probe, make_tools
 from slangking.lookups import Lookups
 from slangking.prompts import INVESTIGATOR_PROMPT
 from slangking.safety import public_text
 from slangking.schemas import RisingVerdict
+
+
+def verdict_model(checklist: Checklist) -> type[BaseModel]:
+    """The answer tool, generated from the checklist: items, `other`, then RisingVerdict's
+    fields. Named RisingVerdict, the tool name the prompt asks for."""
+    return answer_model(checklist, "RisingVerdict", RisingVerdict.__doc__ or "",
+                        tail=fields_of(RisingVerdict))  # fmt: skip
 
 
 def investigate(
@@ -34,29 +45,36 @@ def investigate(
     lock: threading.Lock,  # the same lock `lookups` uses
     settings: Settings,
     blocklist: re.Pattern,
+    checklist: Checklist,
     on_step: Callable[[str, dict], None] | None = None,
-) -> RisingVerdict | None:
-    """Investigate one term, save the verdict and set the term's status. None = no answer."""
+) -> BaseModel | None:
+    """Investigate one term, save the verdict and its checklist, and set the term's status.
+    None = no answer."""
     probe = Probe(posts_left=settings.investigator_posts_per_term)
     graph = build_agent_loop(
         conn,
         models,
-        make_tools(x, bluesky, lookups, day, probe, settings.history_max_days, lock),
-        RisingVerdict,
+        make_tools(conn, x, bluesky, lookups, day, probe, settings.history_max_days, lock),
+        verdict_model(checklist),
         lambda: probe.posts_left > 0,
         settings.investigator_max_rounds,
-        INVESTIGATOR_PROMPT,
+        INVESTIGATOR_PROMPT + "\n\n" + render(checklist),
         "investigator",
     )
     final = run_loop(graph, term, first_message(conn, term, day, settings), on_step)
     db.save_tool_calls(conn, "investigator", term, day, tool_call_log(final["messages"]))
 
-    verdict: RisingVerdict | None = final["answer"]
+    verdict = final["answer"]
     if verdict is None:
         return None  # status stays as it was; it can be tried again another day
     # The reason is shown on the website (judged terms): no handles, nothing from the word list.
+    # The checklist evidence is not public, but gets the same cleaning (it lands in logs).
     handles = {p.author_handle.removesuffix(".bsky.social") for p in probe.seen.values()}
     verdict.reason = public_text(verdict.reason, handles, blocklist)
+    verdict.other = public_text(verdict.other, handles, blocklist)
+    for item in checklist.items:
+        field = f"{item.name}_evidence"
+        setattr(verdict, field, public_text(getattr(verdict, field), handles, blocklist))
     recheck = None
     if verdict.verdict == "too_early":  # the agent chose when; tomorrow if it didn't say
         recheck = day + timedelta(days=max(1, verdict.recheck_in_days))
@@ -74,6 +92,8 @@ def investigate(
         model=models.name,
         created_at=datetime.now(UTC).isoformat(),
     )
+    db.save_checklist_run(conn, "investigator", term, day, checklist, probe.signals,
+                          verdict.model_dump(), models.name)  # fmt: skip
     db.set_status(conn, term, verdict.verdict, verdict.reason, day, recheck)  # status = verdict
     return verdict
 

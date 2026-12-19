@@ -2,26 +2,27 @@
 
 from datetime import date, timedelta
 
-from fakes import Env, FakeLLM, ScriptedAgentLLM, tool_call
+from fakes import Env, FakeLLM, ScriptedAgentLLM, item_fields, rising_verdict, tool_call
 
 from slangking import db
 from slangking.agent_loop import Models
 from slangking.investigator import investigate
-from slangking.investigator_tools import Probe, make_tools
-from slangking.schemas import RisingVerdict
+from slangking.investigator_tools import Probe, make_tools, weekly_sums
 
 DAY = date(2026, 11, 10)
 
 
 def _tools(env: Env, posts: int = 60) -> tuple[dict, Probe]:
     probe = Probe(posts_left=posts)
-    tools = make_tools(env.x, env.bluesky, env.lookups, DAY, probe, 14, env.lock)
+    tools = make_tools(env.conn, env.x, env.bluesky, env.lookups, DAY, probe, 28, env.lock)
     return {t.name: t for t in tools}, probe
 
 
 def _verdict(**fields) -> dict:
+    """The agent's RisingVerdict tool call, with every checklist item answered."""
     base = {"verdict": "rising", "kind": "new_slang", "reason": "grows fast", "confidence": 0.8}
-    return tool_call("RisingVerdict", **{**base, **fields})
+    items = item_fields(Env().investigator_checklist)
+    return tool_call("RisingVerdict", **{**items, **base, **fields})
 
 
 def _run(env: Env, term: str, *script, conclude=None):
@@ -30,7 +31,8 @@ def _run(env: Env, term: str, *script, conclude=None):
     final = FakeLLM(conclude or (lambda _: None))
     models = Models(agent, final, "fake", "fake")
     verdict = investigate(env.conn, term, DAY, models, env.x, env.bluesky, env.lookups,
-                          env.lock, env.settings, env.blocklist)  # fmt: skip
+                          env.lock, env.settings, env.blocklist,
+                          env.investigator_checklist)  # fmt: skip
     return verdict, agent, final
 
 
@@ -102,7 +104,9 @@ def test_verdict_is_saved_with_its_signals() -> None:
     verdict, agent, final = _run(env, "context goblin", *script)
     assert verdict.verdict == "rising" and agent.calls == 2 and final.prompts == []
     inv = db.latest_investigation(env.conn, "context goblin")
-    assert set(inv["signals"]) == {"posts_per_day", "accounts"}
+    assert {"posts_per_day", "accounts", "weekly_mentions", "top_account_share"} <= set(
+        inv["signals"]
+    )
     assert "tensor_tess" not in inv["reason"]  # public text names no one
     assert db.term_row(env.conn, "context goblin")["status"] == "rising"
     calls = env.conn.execute("SELECT tool FROM agent_tool_calls").fetchall()
@@ -119,7 +123,7 @@ def test_too_early_comes_back_on_the_day_it_chose() -> None:
 
 def test_an_agent_that_stops_without_answering_is_asked_once() -> None:
     env = Env()
-    forced = RisingVerdict(verdict="not_rising", kind="jargon", reason="papers", confidence=0.9)
+    forced = rising_verdict(verdict="not_rising", kind="jargon", reason="papers", confidence=0.9)
     verdict, _, final = _run(env, "sparse grafting", "I think it's jargon.",
                              conclude=lambda _: forced)  # fmt: skip
     assert verdict.kind == "jargon" and len(final.prompts) == 1
@@ -130,18 +134,18 @@ def test_an_agent_that_stops_without_answering_is_asked_once() -> None:
 
 def test_a_malformed_answer_is_asked_again() -> None:
     env = Env()
-    forced = RisingVerdict(verdict="rising", kind="new_slang", reason="r", confidence=0.6)
+    forced = rising_verdict(verdict="rising", kind="new_slang", reason="r", confidence=0.6)
     verdict, _, final = _run(env, "yapflation", [_verdict(verdict="maybe")],
                              conclude=lambda _: forced)  # fmt: skip
-    assert verdict == forced and len(final.prompts) == 1
+    assert verdict.model_dump() == forced.model_dump() and len(final.prompts) == 1
 
 
 def test_budget_used_up_goes_straight_to_the_answer() -> None:
     env = Env(investigator_posts_per_term=5)
-    forced = RisingVerdict(verdict="too_early", kind="other", reason="r", confidence=0.3)
+    forced = rising_verdict(verdict="too_early", kind="other", reason="r", confidence=0.3)
     script = [[tool_call("account_history", term="yapflation")], [_verdict()]]
     verdict, agent, _ = _run(env, "yapflation", *script, conclude=lambda _: forced)
-    assert agent.calls == 1 and verdict == forced  # no second agent turn
+    assert agent.calls == 1 and verdict.model_dump() == forced.model_dump()  # no second turn
 
 
 def test_no_answer_leaves_the_status_alone() -> None:
@@ -149,6 +153,41 @@ def test_no_answer_leaves_the_status_alone() -> None:
     verdict, _, _ = _run(env, "yapflation", "no idea")
     assert verdict is None
     assert db.term_row(env.conn, "yapflation")["status"] == "candidate"
+
+
+def test_the_checklist_is_logged_with_version_knobs_and_signals() -> None:
+    env = Env()
+    script = [[tool_call("post_history", term="context goblin")],
+              [_verdict(growth="no", growth_evidence="@tensor_tess posts flat, but I judge"
+                        " it rising anyway")]]  # fmt: skip
+    verdict, _, _ = _run(env, "context goblin", *script)
+    [run] = db.checklist_runs(env.conn, "investigator")
+    assert run["checklist_version"] == "investigator_v1" and run["knobs_version"] == "knobs_v1"
+    assert run["knobs"]["max_top_share"] == 0.5
+    assert run["signals"]["weekly_mentions"] and "active_days" in run["signals"]
+    assert run["verdict"] == "rising"  # it went against the growth guide: saved as given
+    assert run["answers"]["growth"] == "no"
+    assert "tensor_tess" not in run["answers"]["growth_evidence"]  # evidence is cleaned
+
+
+def test_checklist_signal_tools() -> None:
+    env = Env()
+    tools, probe = _tools(env)
+    text = tools["post_history"].invoke({"term": "evalbaiting"})
+    assert "weekly_mentions" in text and len(probe.signals["weekly_mentions"]) == 4
+    assert probe.signals["weekly_mentions"][-1] > probe.signals["weekly_mentions"][-2]
+    assert probe.signals["active_days"] == 5  # evalbaiting starts on day 6
+    tools["question_history"].invoke({"term": "evalbaiting"})
+    assert probe.signals["question_post_count"] > 0
+    tools["account_history"].invoke({"term": "context goblin"})
+    assert probe.signals["new_accounts_this_week"] > 0
+    assert "not available" not in tools["trends_lookup"].invoke({"term": "rizz"})
+    assert probe.signals["google_trends_score"] == 65
+
+
+def test_weekly_sums_end_today_and_drop_a_partial_week() -> None:
+    assert weekly_sums([1] * 3 + [0] * 7 + [2] * 7) == [0, 14]
+    assert weekly_sums([5] * 6) == []
 
 
 def test_public_text_names_no_one() -> None:

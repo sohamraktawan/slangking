@@ -45,13 +45,19 @@ class Settings(BaseSettings):
     safety_llm_provider: Provider | None = None
     safety_llm_model: str | None = None
 
+    # --- Checklists (Scout + Investigator) ---
+    # Versioned YAML checklists; knob values (guide values, not rules) in one file.
+    scout_checklist: Path = Path("config/checklists/scout_v1.yaml")
+    investigator_checklist: Path = Path("config/checklists/investigator_v1.yaml")
+    knobs_path: Path = Path("config/knobs.yaml")
+
     # --- Investigator: is it rising slang? ---
     # Budgets only (cost caps). There are no decision thresholds: code measures, the agent
     # decides.
     max_investigations_per_day: int = Field(default=10, ge=0)  # bounds daily LLM cost
     investigator_posts_per_term: int = Field(default=60, ge=1)  # posts it may sample
     investigator_max_rounds: int = Field(default=4, ge=1)  # LLM turns per term
-    history_max_days: int = Field(default=14, ge=1)  # how far back its tools may look
+    history_max_days: int = Field(default=28, ge=1)  # how far back its tools may look
 
     # --- Decoder: what does it mean? ---
     max_decodes_per_day: int = Field(default=10, ge=0)

@@ -28,6 +28,7 @@ Stage 5: the pipeline is collector → Scout → safety → Investigator (is it 
 ## Key rules
 - Not everything is an agent. Collector and publish are plain code; the Scout is a single LLM step. Only parts that make decisions (Investigator, Decoder) are LangGraph agents; both run the shared loop in `agent_loop.py` and answer through a tool call.
 - No hard-coded decision rules (like "3 days / 5 accounts"): code measures (counts, shares, pages, papers), agents decide. Budgets are cost caps, not decision rules.
+- The Scout and the Investigator answer versioned YAML checklists (`config/checklists/`). Knob values live only in `config/knobs.yaml`: they are guide values shown to the agent, never applied by code. Prompt text and answer schemas are generated from the YAML; every answer is logged in `checklist_runs` with the checklist and knob versions.
 - Use Haiku sparingly. Mock data and mock lookups are plain code: never an LLM.
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
 - Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.

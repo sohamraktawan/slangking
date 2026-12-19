@@ -81,21 +81,33 @@ START -> collect -> scout -> safety -> investigate -> decode -> publish -> END  
 ```
 
 - **collect** (plain code): see above.
-- **scout** (one LLM step, not an agent): lists every possible candidate (unusual, unknown,
-  repeated or asked-about words; acronyms and product names too). Its reason starts with
+- **scout** (one LLM step, not an agent): code first computes signals for every phrase in
+  today's posts (posts, accounts, novelty vs our older posts). The Scout then picks terms,
+  answers its checklist for each and decides candidate or not. Its reason starts with
   counts made by code: "seen in 14 posts by 11 accounts today, 3 asking what it means".
 - **safety** (word list + one LLM call per day): drops sexual content, slurs and hate
   terms. Every decision is stored in `safety_checks` (future training data for a fine-tuned
   safety model, set via `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`).
-- **investigate** (agent): *is it rising slang?* Tools measure the word's history on X and
-  Bluesky (posts per day, accounts per day and new ones joining, one-person and spam
-  patterns, people asking what it means), replies, the web and Wikipedia/arXiv. No
-  hard-coded thresholds: the agent decides **rising**, **too_early** (and when to look
-  again) or **not_rising** (and what it is instead).
+- **investigate** (agent): *is it rising slang?* Its checklist guides which tools it calls.
+  Tools measure the word's history on X and Bluesky (posts per day, accounts per day and
+  new ones joining, one-person and spam patterns, people asking what it means), search
+  interest, replies, the web and Wikipedia/arXiv. No hard-coded thresholds: the agent
+  decides **rising**, **too_early** (and when to look again) or **not_rising** (and what it
+  is instead).
 - **decode** (agent): *what does it mean?* Reads posts, replies, the bios of people who use
   it and the web; gives meaning, usage, who uses it, other meanings and a confidence.
 - **publish** (plain code): word-list check on everything public, then a snapshot of all
   the context in the day's published list.
+
+**Checklists.** The Scout and the Investigator answer a versioned YAML checklist before they
+decide ([`config/checklists/`](config/checklists)): per item yes / no / unclear / skipped
+plus evidence, then `other`, a verdict, a confidence and a reason. Signals are numbers made
+by code; knobs in [`config/knobs.yaml`](config/knobs.yaml) are guide values the agent
+compares them with. Knobs are guidance, not rules: the agent decides and explains when it
+goes against one. The prompt text and the answer schema are generated from the YAML, so
+adding an item is a file edit. Every answer is logged in `checklist_runs` with the
+checklist version and knob values. First experiment:
+[`docs/experiments/2026-12-checklists-v1`](docs/experiments/2026-12-checklists-v1/README.md).
 
 Both agents run one hand-built LangGraph loop (`agent_loop.py`) and give their final answer
 as a tool call, so no extra LLM call is needed. Every LLM call's tokens are logged to
@@ -172,7 +184,9 @@ src/slangking/
 ├── budget.py       # BudgetGuard: daily caps + usage log for every source call
 ├── collector.py    # daily collection (plain code, no LLM)
 ├── schemas.py      # Pydantic shapes the LLM must answer in
-├── prompts.py      # system prompts
+├── prompts.py      # system prompts (checklist part generated)
+├── checklists.py   # YAML checklists -> prompt text + answer schema; startup checks
+├── scout_signals.py # the Scout's signals: phrases, counts, novelty (code, before the LLM)
 ├── scout.py        # Scout: finds candidate terms (one LLM step)
 ├── safety.py       # word list + LLM safety check
 ├── agent_loop.py          # the hand-built LangGraph agent loop both agents use

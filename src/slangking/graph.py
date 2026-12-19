@@ -29,6 +29,7 @@ from langgraph.runtime import Runtime
 from slangking import db
 from slangking.agent_loop import Models
 from slangking.budget import BudgetGuard
+from slangking.checklists import Checklist
 from slangking.collector import CommunityResult, collect
 from slangking.communities import Community
 from slangking.config import Settings
@@ -65,6 +66,8 @@ class Context:
     decoder: Models
     lookups: Lookups
     lock: threading.Lock  # the one DB lock (shared with lookups and the agents' tools)
+    scout_checklist: Checklist
+    investigator_checklist: Checklist
 
 
 def collect_node(state: DailyState, runtime: Runtime[Context]) -> dict:
@@ -83,6 +86,7 @@ def scout_node(state: DailyState, runtime: Runtime[Context]) -> dict:
         day=state["day"],
         batch_size=s.scout_batch_size,
         max_candidates=s.max_candidates_per_day,
+        checklist=ctx.scout_checklist,
         skip=db.blocked_terms(ctx.conn),  # never re-propose a blocked term
         known=db.known_terms(ctx.conn),  # reuse existing names for the same term
     )
@@ -113,7 +117,8 @@ def investigate_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     out = {}
     for term in todo:
         verdict = investigate(ctx.conn, term, day, ctx.investigator, ctx.x, ctx.bluesky,
-                              ctx.lookups, ctx.lock, ctx.settings, ctx.blocklist)  # fmt: skip
+                              ctx.lookups, ctx.lock, ctx.settings, ctx.blocklist,
+                              ctx.investigator_checklist)  # fmt: skip
         out[term] = verdict.verdict if verdict else "no answer"
     return {"investigated": out}
 

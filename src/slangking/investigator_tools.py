@@ -1,7 +1,9 @@
 """The Investigator's tools, built fresh for each term. They answer: is it rising slang?
 
 Every tool returns numbers measured by code (plus a few sample posts). There are no
-thresholds here: the agent weighs the numbers and decides. The numbers are also kept in
+thresholds here: the agent weighs the numbers and decides. Each checklist signal is
+returned by one tool, under its exact name (SIGNAL_SOURCES); the checklist in the prompt
+says which, and the agent chooses which tools to call. The numbers are also kept in
 `signals` (no author handles), saved with the verdict and shown on the website.
 
 The LLM sees each tool's name, docstring and arguments, and decides which to call. It can
@@ -11,6 +13,7 @@ budget guards log each call) holds `lock`. Lookups take the same lock themselves
 around their DB access, so network calls still run in parallel.
 """
 
+import sqlite3
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
@@ -18,12 +21,24 @@ from datetime import date, timedelta
 
 from langchain_core.tools import BaseTool, tool
 
+from slangking import db
 from slangking.budget import BudgetGuard
 from slangking.lookups import Lookups
 from slangking.sources.base import Post
 
 COMMUNITY = "investigator"  # how its reads show up in api_usage
 NEW_ACCOUNT_DAYS = 30  # "new account" in the stats (a description, not a decision rule)
+WEEK = 7
+
+# Checklist signal -> the tool that returns it (shown in the prompt; checked at startup).
+SIGNAL_SOURCES = {
+    "weekly_mentions": "from post_history",
+    "active_days": "from post_history",
+    "question_post_count": "from question_history",
+    "new_accounts_this_week": "from account_history",
+    "top_account_share": "from account_history",
+    "google_trends_score": "from trends_lookup",
+}
 
 
 @dataclass
@@ -37,6 +52,7 @@ class Probe:
 
 
 def make_tools(
+    conn: sqlite3.Connection,
     x: BudgetGuard,
     bluesky: BudgetGuard,
     lookups: Lookups,
@@ -52,10 +68,10 @@ def make_tools(
         return [day - timedelta(days=i) for i in range(days - 1, -1, -1)]  # oldest first
 
     @tool
-    def post_history(term: str, days: int = 14) -> str:
+    def post_history(term: str, days: int = 28) -> str:
         """How often the term was used per day on X and Bluesky over the last `days` days
-        (all posts, from the platforms' count endpoints). Shows frequency and whether use
-        is increasing. Free."""
+        (all posts, from the platforms' count endpoints), plus the signals weekly_mentions
+        and active_days. Shows frequency and whether use is increasing. Free."""
         dates = window(days)
         with lock:
             counts = {
@@ -70,6 +86,11 @@ def make_tools(
         with lock:
             probe.signals["posts_per_day"] = rows
         totals = [r["x"] + r["bluesky"] for r in rows]
+        weekly = weekly_sums(totals)
+        active = sum(t > 0 for t in totals)
+        with lock:
+            probe.signals["weekly_mentions"] = weekly
+            probe.signals["active_days"] = active
         first = next((r["day"] for r, t in zip(rows, totals, strict=True) if t), None)
         if first == rows[0]["day"]:
             first = f"already in use on {first}, the first day of this window"
@@ -79,13 +100,15 @@ def make_tools(
             f"Total {sum(totals)}. Last 3 days: {sum(totals[-3:])}; the 3 days before: "
             f"{sum(totals[-6:-3])}. First day with any use: {first or 'none in this window'}."
         )
+        lines.append(f"weekly_mentions (7-day sums, oldest first, last = this week): {weekly}")
+        lines.append(f"active_days: {active} of {len(rows)}")
         return "\n".join(lines)
 
     @tool
-    def question_history(term: str, days: int = 14) -> str:
+    def question_history(term: str, days: int = 28) -> str:
         """How many posts per day ask what the term means ("what does X mean", "why is
-        everyone saying X"), on X and Bluesky, plus up to 3 of today's questions. Free
-        counts; the samples use post budget."""
+        everyone saying X"), on X and Bluesky, the signal question_post_count (this week),
+        plus up to 3 of today's questions. Free counts; the samples use post budget."""
         dates = window(days)
         with lock:
             counts = {
@@ -99,10 +122,13 @@ def make_tools(
              + counts["bluesky"][d.isoformat()]}
             for d in dates
         ]  # fmt: skip
+        this_week = sum(r["count"] for r in rows[-WEEK:])
         with lock:
             probe.signals["questions_per_day"] = rows
+            probe.signals["question_post_count"] = this_week
         lines = [f"Posts asking what '{term}' means, per day (X + Bluesky):"]
         lines += [f"{r['day']}: {r['count']}" for r in rows]
+        lines.append(f"question_post_count (last 7 days): {this_week}")
         lines += ["Today's questions:"] + [_line(p) for p in sample]
         lines.append(f"budget left: {probe.posts_left} posts")
         return "\n".join(lines)
@@ -112,7 +138,8 @@ def make_tools(
         """Who uses the term, day by day: samples up to `per_day` posts per day per
         platform and counts distinct accounts, accounts new to the term, how much the
         top accounts write, brand-new accounts and repeated identical texts (spam).
-        Returns a few sample posts with ids for get_replies. Uses post budget."""
+        Returns the signals new_accounts_this_week and top_account_share, and a few sample
+        posts with ids for get_replies. Uses post budget."""
         posts: list[tuple[str, Post]] = []  # (day, post)
         with lock:
             for d in window(days):
@@ -123,9 +150,14 @@ def make_tools(
                     found = g.search_term(term, limit, d, COMMUNITY)
                     _remember(probe, found)
                     posts += [(d.isoformat(), p) for p in found]
-        stats = account_stats(posts, day)
+        week_start = (day - timedelta(days=WEEK - 1)).isoformat()
+        with lock:  # accounts we saw using it before this week: sampled now, or stored
+            earlier = db.authors_using(conn, term, before=week_start)
+        stats = account_stats(posts, day, week_start, earlier)
         with lock:
             probe.signals["accounts"] = stats
+            probe.signals["new_accounts_this_week"] = stats["new_accounts_this_week"]
+            probe.signals["top_account_share"] = stats["top_account_share"]
         if not posts:
             return f"No posts found for '{term}'. budget left: {probe.posts_left} posts"
         lines = [f"Accounts using '{term}' per day (sampled posts / accounts / new to term):"]
@@ -133,8 +165,9 @@ def make_tools(
             f"{r['day']}: {r['sampled']} / {r['accounts']} / {r['new']}" for r in stats["days"]
         ]
         lines.append(
-            f"Overall: {stats['posts']} posts from {stats['accounts']} accounts; top account "
-            f"wrote {stats['top_account_share']:.0%}, top 3 wrote {stats['top3_share']:.0%}; "
+            f"Overall: {stats['posts']} posts from {stats['accounts']} accounts; "
+            f"new_accounts_this_week: {stats['new_accounts_this_week']}; top_account_share: "
+            f"{stats['top_account_share']:.2f}; top 3 wrote {stats['top3_share']:.0%}; "
             f"{stats['new_account_share']:.0%} of posts from accounts under "
             f"{NEW_ACCOUNT_DAYS} days old; {stats['distinct_text_share']:.0%} of texts are "
             "distinct."
@@ -176,6 +209,17 @@ def make_tools(
         return "\n".join(lines)
 
     @tool
+    def trends_lookup(term: str) -> str:
+        """The signal google_trends_score: how much people search for the term (Google
+        Trends, 0-100, on this day). A high score means most people already know it. Free."""
+        score, note = lookups.trends(term, day)
+        with lock:
+            probe.signals["google_trends_score"] = score
+        if score is None:
+            return f"google_trends_score: not available ({note})"
+        return f"google_trends_score: {score} ({note})"
+
+    @tool
     def reference_lookup(term: str) -> str:
         """Is the term already established? Wikipedia/Wikidata entries (a word, product,
         company, person or model name) and the number of AI papers (arXiv) using it. Free."""
@@ -190,10 +234,23 @@ def make_tools(
         return "\n".join(lines)
 
     return [post_history, question_history, account_history, get_replies, web_search,
-            reference_lookup]  # fmt: skip
+            trends_lookup, reference_lookup]  # fmt: skip
 
 
-def account_stats(posts: list[tuple[str, Post]], today: date) -> dict:
+def weekly_sums(daily: list[int]) -> list[int]:
+    """Daily counts (oldest first) -> 7-day sums, oldest first; the last sum ends today.
+    A partial oldest week is dropped so every number covers 7 days."""
+    full = len(daily) // WEEK * WEEK
+    recent = daily[len(daily) - full :]
+    return [sum(recent[i : i + WEEK]) for i in range(0, full, WEEK)]
+
+
+def account_stats(
+    posts: list[tuple[str, Post]],
+    today: date,
+    week_start: str = "",  # first day of this week (ISO); "" = no weekly split
+    earlier: frozenset[str] | set[str] = frozenset(),  # accounts known from before the week
+) -> dict:
     """Spread numbers from sampled posts. Counts only: no handles leave this function."""
     by_day: dict[str, list[Post]] = {}
     for d, p in posts:
@@ -209,9 +266,12 @@ def account_stats(posts: list[tuple[str, Post]], today: date) -> dict:
     n = len(all_posts) or 1
     top = Counter(p.author_handle for p in all_posts).most_common(3)
     young = sum((today - p.author_created_at.date()).days < NEW_ACCOUNT_DAYS for p in all_posts)
+    before_week = {p.author_handle for d, p in posts if d < week_start} | set(earlier)
+    this_week = {p.author_handle for d, p in posts if d >= week_start}
     return {
         "days": days,
         "posts": len(all_posts),
+        "new_accounts_this_week": len(this_week - before_week),
         "accounts": len(seen_before),
         "top_account_share": round(top[0][1] / n, 2) if top else 0.0,
         "top3_share": round(sum(c for _, c in top) / n, 2),

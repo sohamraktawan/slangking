@@ -1,8 +1,12 @@
 """Scout: one LLM step that reads a day's posts and proposes candidate terms.
 
-Not an agent: it doesn't choose tools or loop. Code sends posts in batches, the LLM
-returns structured output, and plain code checks and merges the answers. The Scout keeps
-anything that might be slang (acronyms and product names too); the Investigator decides.
+Not an agent: it doesn't choose tools or loop.
+1. Code computes signals for every phrase in today's posts first (scout_signals.py).
+2. Code sends posts in batches, each with a table of its most novel phrases. The LLM picks
+   terms and, for each, answers the Scout checklist (config/checklists/) and decides:
+   candidate or not_candidate.
+3. Plain code checks and merges the answers, and logs every checklist answer.
+The Investigator makes the real decision later.
 
 Its reason always starts with counts made by code ("seen in 14 posts by 11 accounts today,
 3 asking what it means"), never by the LLM.
@@ -14,11 +18,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
 from langchain_core.language_models import BaseChatModel
+from pydantic import BaseModel, Field, create_model
 
 from slangking import db
+from slangking.checklists import Checklist, answer_model, fields_of, item_answers, render
 from slangking.llm import ask_structured
 from slangking.prompts import SCOUT_PROMPT
-from slangking.schemas import ScoutOutput
+from slangking.schemas import ScoutTermHead, ScoutVerdict
+from slangking.scout_signals import PhraseStats
+
+TABLE_SIZE = 40  # phrases shown per batch (a prompt-size cap, not a decision rule)
 
 QUESTION_PHRASES = (
     "what does",
@@ -39,8 +48,8 @@ def is_question(text: str) -> bool:
 @dataclass
 class Candidate:
     term: str
-    why: str  # the LLM's sentence
-    signals: list[str] = field(default_factory=list)  # unusual / unknown / repeated / asked_about
+    why: str  # the LLM's checklist reason
+    checklist: dict = field(default_factory=dict)  # item -> {"answer", "evidence"}
     posts: list[dict] = field(default_factory=list)  # every post today that contains the term
 
     @property
@@ -49,13 +58,24 @@ class Candidate:
 
     @property
     def reason(self) -> str:
-        """Counts by code, then the LLM's signals and sentence."""
+        """Counts by code, then the LLM's checklist reason."""
         asking = sum(is_question(p["text"]) for p in self.posts)
         counts = f"seen in {len(self.posts)} posts by {self.authors} accounts today"
         if asking:
             counts += f", {asking} asking what it means"
-        signals = ", ".join(self.signals) or "candidate"
-        return f"{counts}. {signals}: {self.why}"
+        return f"{counts}. {self.why}"
+
+
+def scout_models(checklist: Checklist) -> tuple[type[BaseModel], type[BaseModel]]:
+    """The Scout's answer schemas, generated from its checklist: one term, and the list."""
+    term_model = answer_model(
+        checklist, "ScoutTerm", "One term the Scout picked, with its checklist.",
+        head=fields_of(ScoutTermHead), tail=fields_of(ScoutVerdict),
+    )  # fmt: skip
+    output = create_model(
+        "ScoutOutput", terms=(list[term_model], Field(description="The terms you picked."))
+    )
+    return term_model, output
 
 
 def run_scout(
@@ -65,6 +85,7 @@ def run_scout(
     day: date,
     batch_size: int,
     max_candidates: int,
+    checklist: Checklist,
     skip: set[str] = frozenset(),
     known: set[str] = frozenset(),
     purpose: str = "scout",
@@ -72,12 +93,19 @@ def run_scout(
     posts = db.posts_on(conn, day)
     groups = group_by_text(posts)
     texts = list(groups)  # one entry per distinct text
+    stats = PhraseStats(conn, day, posts)  # the signals, computed before any LLM call
+    _, output_model = scout_models(checklist)
+    system = SCOUT_PROMPT + "\n\n" + render(checklist)
 
     found: dict[str, Candidate] = {}
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
-        prompt = "Posts:\n" + "\n".join(f"[{i}] {text}" for i, text in enumerate(batch, 1))
-        reply = ask_structured(llm, ScoutOutput, SCOUT_PROMPT, prompt)
+        table = stats.table(batch, TABLE_SIZE)
+        prompt = (
+            "PHRASE TABLE:\n" + "\n".join(r.line() for r in table)
+            + "\n\nPosts:\n" + "\n".join(f"[{i}] {text}" for i, text in enumerate(batch, 1))
+        )  # fmt: skip
+        reply = ask_structured(llm, output_model, system, prompt)
         db.log_llm_call(
             conn,
             provider=model[0],
@@ -91,6 +119,7 @@ def run_scout(
         if reply.parsed is None:
             continue  # the answer didn't fit the schema; skip this batch, don't crash
 
+        in_table = {r.phrase for r in table}
         for t in reply.parsed.terms:
             term = normalize(t.term)
             if not term or term in skip:
@@ -99,9 +128,14 @@ def run_scout(
             cited = [batch[n - 1] for n in t.post_numbers if 1 <= n <= len(batch)]
             if not any(term in text.lower() for text in cited):
                 continue
+            signals = {**stats.get(term).as_dict(), "in_table": term in in_table}
+            answers = {**t.model_dump(exclude={"post_numbers"}), "term": term}
+            db.save_checklist_run(conn, purpose, term, day, checklist, signals, answers, model[1])
+            if t.verdict != "candidate":
+                continue
             name = _pick_name(term, known, found)
-            candidate = found.setdefault(name, Candidate(name, t.why))
-            candidate.signals = sorted(set(candidate.signals) | set(t.signals))
+            candidate = found.setdefault(name, Candidate(name, t.reason))
+            candidate.checklist = item_answers(t, checklist)
 
     for c in found.values():  # count every post today that contains the term, not just cited
         c.posts = [p for p in posts if contains(p["text"], c.term)]

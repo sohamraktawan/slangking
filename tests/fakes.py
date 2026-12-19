@@ -59,6 +59,58 @@ class ScriptedAgentLLM:
         return AIMessage("", tool_calls=step, usage_metadata=usage)
 
 
+def scout_checklist():
+    """The real Scout checklist from config/ (tests check the shipped files load)."""
+    from pathlib import Path
+
+    from slangking.checklists import load_checklist
+    from slangking.scout_signals import SIGNAL_SOURCES
+
+    return load_checklist(Path("config/checklists/scout_v1.yaml"), Path("config/knobs.yaml"),
+                          "scout", SIGNAL_SOURCES)  # fmt: skip
+
+
+def investigator_checklist():
+    from pathlib import Path
+
+    from slangking.checklists import load_checklist
+    from slangking.investigator_tools import SIGNAL_SOURCES
+
+    return load_checklist(Path("config/checklists/investigator_v1.yaml"),
+                          Path("config/knobs.yaml"), "investigator", SIGNAL_SOURCES)  # fmt: skip
+
+
+def item_fields(checklist, answer: str = "yes") -> dict:
+    """Every checklist item answered the same way, plus an empty `other`."""
+    items = {}
+    for i in checklist.items:
+        items[i.name], items[f"{i.name}_evidence"] = answer, "test"
+    return {**items, "other": ""}
+
+
+def scout_output(terms: list[tuple[str, list[int]]], verdict: str = "candidate",
+                 reason: str = "new"):  # fmt: skip
+    """A parsed Scout answer: each (term, post_numbers) with a full checklist."""
+    from slangking.scout import scout_models
+
+    checklist = scout_checklist()
+    term_model, output = scout_models(checklist)
+    return output(terms=[
+        term_model(term=t, post_numbers=nums, **item_fields(checklist), verdict=verdict,
+                   confidence=0.7, reason=reason)
+        for t, nums in terms
+    ])  # fmt: skip
+
+
+def rising_verdict(**fields):
+    """A RisingVerdict (the generated model) with every checklist item answered."""
+    from slangking.investigator import verdict_model
+
+    checklist = investigator_checklist()
+    base = {"verdict": "rising", "kind": "new_slang", "reason": "grows fast", "confidence": 0.8}
+    return verdict_model(checklist)(**item_fields(checklist), **{**base, **fields})
+
+
 class Env:
     """Everything an agent needs, on mock data: DB, sources, lookups (no LLM), settings."""
 
@@ -78,6 +130,8 @@ class Env:
         self.bluesky = BudgetGuard(MockSource("bluesky"), self.conn, 10_000, 0.0)
         self.lookups = make_lookups(self.conn, "mock", None, [], 1, 7, self.lock)
         self.settings = Settings(_env_file=None, **settings)
+        self.scout_checklist = scout_checklist()
+        self.investigator_checklist = investigator_checklist()
         self.blocklist = re.compile(rf"(?<!\w)(?:{blocklist_words})(?!\w)", re.I)
 
 
