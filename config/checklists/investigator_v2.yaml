@@ -1,0 +1,38 @@
+# Investigator checklist v2: only `growth` changed from v1 (it measured how LONG a term
+# had been rising, so a fast new term could not meet it; now it measures how FAST).
+# Same format as scout_v1.yaml. Here each signal is returned by one
+# of the Investigator's tools; the agent decides which tools to call.
+version: investigator_v2
+items:
+  - name: growth
+    question: "Is use growing fast right now?"
+    signal: growth_ratio
+    knob: min_growth_ratio
+    guide: "usually this week >= {min_growth_ratio}x last week. A steep rise over a few days can count; do not wait for more weeks just to meet this guide"
+  - name: new_adopters
+    question: "Are new accounts starting to use it?"
+    signal: new_accounts_this_week
+    knob: min_new_accounts
+    guide: "usually at least {min_new_accounts} new accounts this week"
+  - name: concentration
+    question: "Is it mostly one account or one viral post?"
+    signal: top_account_share
+    knob: max_top_share
+    guide: "over {max_top_share} from the top account = concentrated"
+  - name: persistence
+    question: "Does it show up on many days?"
+    signal: active_days
+    knob: min_active_days
+    guide: "usually on at least {min_active_days} days"
+  - name: already_mainstream
+    question: "Do most people already know it?"
+    signal: google_trends_score
+    knob: mainstream_trends
+    guide: "a score of {mainstream_trends}+ = mainstream"
+  - name: already_established
+    question: "Dictionary word, product, name or standard jargon?"
+  - name: asked_about
+    question: "Are people asking what it means?"
+    signal: question_post_count
+  - name: meaning_clear
+    question: "Can you tell what it means from the posts?"

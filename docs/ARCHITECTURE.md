@@ -42,6 +42,7 @@ only **reads** the database.
 |---|---|
 | **Not everything is an agent** | Collector, safety word list and publish are plain code; the Scout is a single LLM call; only the Investigator and the Decoder are agents (they choose tools and decide when to stop). |
 | **Code measures, agents decide** | No hard-coded decision rules (no "3 days / 5 accounts" gate, no "top 3 > 60%" rule). Tools return numbers computed by code; the agent weighs them. Budgets are cost caps, not decision rules. |
+| **Checklists with guide values** | The Scout and the Investigator answer a versioned YAML checklist (`config/checklists/`) before deciding. Signals are numbers made by code; knobs (`config/knobs.yaml`) are guide values the agent compares them with. Code never applies a knob: the agent decides and explains in the evidence when it goes against one. Every checklist answer is logged with its version and knob values. |
 | **Never trust the LLM where code can check** | Scout counts are computed by code; Scout terms must appear in a cited post; examples must be posts the Decoder really read; web sources must be URLs a tool really returned; public text is scrubbed of handles and checked against the word list; safety fails closed. |
 | **Model-agnostic** | Only `llm.py` knows about providers. Switching Claude / OpenAI / local is one setting. |
 | **Cost first, Haiku sparingly** | Haiku by default, every LLM call logged with tokens; the agents answer through a tool call (no extra "conclude" call); mock data and mock lookups use **no LLM at all**. |
@@ -65,7 +66,9 @@ src/slangking/
 ├── budget.py              BudgetGuard: the one gate for every source call (caps + usage log)
 ├── collector.py           daily collection (plain code)
 ├── schemas.py             Pydantic shapes the LLM must answer in
-├── prompts.py             system prompts
+├── prompts.py             system prompts (the checklist part is generated)
+├── checklists.py          loads + checks the YAML checklists; builds prompt text and schemas
+├── scout_signals.py       the Scout's signals (phrases, counts, novelty), before the LLM
 ├── scout.py               candidate terms (one LLM step) + reason with code-made counts
 ├── safety.py              word list + LLM safety check; public_text() scrubbing
 ├── agent_loop.py          the hand-built LangGraph agent loop both agents use
@@ -76,6 +79,8 @@ src/slangking/
 ├── publish.py             publish (plain code): word-list check + daily snapshot
 ├── lookups.py             web search, Wikipedia/Wikidata, arXiv (mock + live), cached
 ├── graph.py               the daily LangGraph graph that connects everything
+├── checklist_report.py    experiment report: checklist answers vs a baseline run (mock)
+├── trace_report.py        one term's full story from agent_trace (`slangking trace`)
 ├── api.py                 FastAPI, read-only JSON API
 ├── web/index.html         the web page (plain HTML + JS)
 └── cli.py                 every command (`uv run slangking --help`)
@@ -120,15 +125,22 @@ START → collect → scout → safety → investigate → decode → publish �
   lookups, the DB lock. Passed once with `graph.invoke({"day": d}, context=ctx)`; tests pass
   fakes here.
 
-### scout (`scout.py`): one structured LLM step
-1. Group identical texts (sent once, but every post still counts).
-2. Numbered batches to the LLM (`json_schema` structured output). The prompt keeps
-   anything that might be slang, acronyms and product names included: **unusual**,
-   **unknown**, **repeated** or **asked about**.
-3. Plain code: normalize; keep a term only if a cited post really contains it; merge name
-   variants; then **count every post today that contains the term** (not just the ones the
-   LLM cited). The saved reason starts with those counts: *"seen in 14 posts by 11 accounts
-   today, 3 asking what it means. unknown, repeated: new compound word"*.
+### scout (`scout.py`): one structured LLM step, with a checklist
+1. **Signals first, in code** (`scout_signals.py`): every 1–3 word phrase in today's posts
+   (no handles, URLs, hashtags, bare numbers, stopword edges) gets `post_count`,
+   `distinct_accounts` and `novelty_ratio`: its share of our posts this week ÷ its share in
+   the 4 weeks before, +1 smoothing on the older count; `None` = no older posts yet.
+2. Group identical texts (sent once, but every post still counts).
+3. Numbered batches to the LLM (`json_schema` structured output), each with a **phrase
+   table**: the 40 most novel phrases in that batch with their signals (a prompt-size cap).
+   For each term it picks, the LLM answers the Scout checklist (novelty, repeated,
+   multiple_accounts, context_clues, new_meaning, not_junk) and decides `candidate` /
+   `not_candidate`. "Unknown to the model" is gone: novelty replaced it.
+4. Plain code: normalize; keep a term only if a cited post really contains it; **log every
+   checklist answer** to `checklist_runs` (with the term's signals and whether it was in the
+   table); candidates only: merge name variants, then **count every post today that
+   contains the term**. The saved reason starts with those counts: *"seen in 14 posts by 11
+   accounts today, 3 asking what it means. <checklist reason>"*.
 
 ### safety (`safety.py`): two layers
 Word list (`config/blocklist.txt`), then one LLM call per day for new terms (fails
@@ -169,12 +181,27 @@ START → agent → route?
 Threads and SQLite: one Python `sqlite3` connection must not be used by two threads at
 once. The tools share **one lock** around DB access; lookups take it only around their own
 DB access, so network calls still run in parallel. Every tool call and (the start of) its
-result is saved in `agent_tool_calls`.
+result is saved in `agent_tool_calls`; the whole run (prompts, thinking, every tool call
+with its full result, the answer) in `agent_trace`.
 
 ### Investigator (`investigator.py`, `investigator_tools.py`): is it rising slang?
 
 The first message already contains, for free: today's Scout reason, our own history (first
-seen, days the Scout found it) and any earlier verdict.
+seen, days the Scout found it) and any earlier verdict. The system prompt ends with the
+**Investigator checklist**, generated from `config/checklists/investigator_v2.yaml`: each
+item, its signal, **which tool returns that signal**, and its guide value. The agent uses
+it to choose tools; items it doesn't check are answered `skipped`.
+
+| Checklist item | Signal | From |
+|---|---|---|
+| growth | `growth_ratio` = (last 7 days + 1) ÷ (the 7 days before + 1); `weekly_mentions` is also shown | `post_history` |
+| new_adopters | `new_accounts_this_week` (sampled this week, never seen before: sampled earlier or stored) | `account_history` |
+| concentration | `top_account_share` | `account_history` |
+| persistence | `active_days` | `post_history` |
+| already_mainstream | `google_trends_score` (mock: plain code; live: not available yet) | `trends_lookup` |
+| already_established | (judgment) | `reference_lookup`, `web_search` |
+| asked_about | `question_post_count` (last 7 days) | `question_history` |
+| meaning_clear | (judgment) | sample posts, `get_replies` |
 
 | Tool | Question | Source | Budget |
 |---|---|---|---|
@@ -184,13 +211,21 @@ seen, days the Scout found it) and any earlier verdict.
 | `get_replies(post_id)` | How do people react? | X or Bluesky | posts |
 | `web_search(term)` | Mainstream? | `lookups.web`: pages, what each says, dates | 1 search |
 | `reference_lookup(term)` | Established word, product/model name, paper jargon? | Wikipedia/Wikidata + arXiv | free |
+| `trends_lookup(term)` | Do most people already know it? | `lookups.trends` (Google Trends-like 0–100) | free |
 
 Every tool's numbers also go into `signals` (no handles): saved with the verdict and shown
-on the website. The answer is a `RisingVerdict`: `rising` / `too_early` / `not_rising`, a
+on the website. The answer is a `RisingVerdict`, generated from the checklist: per item a
+flat `<item>` (yes / no / unclear / skipped) and `<item>_evidence`, then `other`, then
+`rising` / `too_early` / `not_rising`, a
 `kind` (new_slang, established_word, mainstream, product_or_name, jargon, one_group, spam,
 typo...), a reason naming the numbers, a confidence and, for `too_early`, `recheck_in_days`
 (the agent's choice; code turns it into `terms.recheck_on`). The reason is public (the
-"judged" toggle), so it goes through `public_text()`.
+"judged" toggle), so it goes through `public_text()`; the evidence fields get the same
+cleaning. The whole answer is logged to `checklist_runs`.
+
+Why flat fields and not `{answer, evidence}` objects: in the first real run Haiku flattened
+the nested objects in its tool call (`"growth": "no", "growth_evidence": ...`), which
+failed validation and cost an extra forced call per term.
 
 ### Decoder (`decoder.py`, `decoder_tools.py`): what does it mean?
 
@@ -253,6 +288,8 @@ http(s) URLs, bar charts for posts and questions per day.
 | `agent_tool_calls` | both agents | every tool call, its arguments and the start of its result | no |
 | `publications` | publish | the daily published lists: one public snapshot per term | **yes** |
 | `lookup_cache` | lookups | cached web / entity / arXiv results | no |
+| `checklist_runs` | Scout, investigator | every checklist answer: checklist + knobs version, knob values, signals, the full answer, verdict, confidence | no |
+| `agent_trace` | Scout, investigator, decoder | every step of every run, in order: system prompt, prompt, thinking summary, text, tool calls, full tool results, answer (or forced answer) | no |
 
 Plain SQL, `CREATE TABLE IF NOT EXISTS`, no migrations yet (local DBs are rebuildable).
 Mock runs use `data/slangking.mock.db`. Posts the agents fetch are tagged with their
@@ -314,7 +351,9 @@ sentences or kept a `$` (cashtag); the prompt now asks for 1–3 word terms and 
 ## 11. The LLM layer (`llm.py`)
 
 - `get_chat_model(settings, effort=None)`: Anthropic, OpenAI or `local` (OpenAI-compatible
-  server via `LLM_BASE_URL`). `effort` is Anthropic-only.
+  server via `LLM_BASE_URL`). `effort` is Anthropic-only. With `TRACE_THINKING` (default
+  on), Anthropic models return a summary of their thinking (`display: "summarized"`; the
+  default "omitted" returns it empty). Same cost; it is saved in `agent_trace`.
 - `ask_structured(llm, Schema, system, user)`: structured output plus token usage and
   latency (Scout, safety, the forced final answer).
 - `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`: planned fine-tuned small safety model.
@@ -369,9 +408,10 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 
 | Group | Settings |
 |---|---|
-| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
+| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `TRACE_THINKING`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
 | Sources | `USE_MOCK_SOURCES`, `COMMUNITIES_PATH`, `X_DAILY_POST_CAP`, `X_COST_PER_POST`, `BLUESKY_DAILY_POST_CAP` |
 | Scout + safety | `SCOUT_BATCH_SIZE`, `MAX_CANDIDATES_PER_DAY`, `BLOCKLIST_PATH` |
+| Checklists | `SCOUT_CHECKLIST`, `INVESTIGATOR_CHECKLIST`, `KNOBS_PATH` (knob values: `config/knobs.yaml`) |
 | Investigator | `MAX_INVESTIGATIONS_PER_DAY`, `INVESTIGATOR_POSTS_PER_TERM`, `INVESTIGATOR_MAX_ROUNDS`, `HISTORY_MAX_DAYS` |
 | Decoder | `MAX_DECODES_PER_DAY`, `DECODER_POSTS_PER_TERM`, `DECODER_MAX_ROUNDS` |
 | Lookups | `LOOKUPS`, `LOOKUP_CACHE_DAYS`, `WEB_MAX_SEARCHES`, `WEB_DOMAINS_PATH` |
@@ -393,6 +433,8 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 | `slangking published [--date]` | the day's published list |
 | `slangking lookup web\|entity\|arxiv "<term>" [--live]` | one lookup, to check the services |
 | `slangking scout-eval [--date] [--batch-size]` | mock only: planted terms found by the Scout |
+| `slangking checklist-report --baseline <db> --out <folder> [--compare <db>]` | mock only: report on the checklist answers vs a baseline run (and publish days vs an earlier checklist run), plus JSONL exports of `checklist_runs` and `agent_trace` |
+| `slangking trace --term <term> [--out file.md]` | one term's full story: what each agent saw, thought and did |
 | `slangking serve [--port]` | web page + JSON API (docs at `/docs`) |
 | `slangking ping` / `init-db` | check the LLM / create the database |
 
@@ -406,9 +448,15 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
    checks, grounded tool checks and fixed thresholds. It worked on mock data, but needed
    hard-coded rules (an evidence gate, a 60% concentration rule) and its fixed thresholds
    kept needing corrections (sampling bias, meaning-consistency).
-3. **Investigator + Decoder** (now): split the two questions. Code measures history,
+3. **Investigator + Decoder**: split the two questions. Code measures history,
    spread and questions; the Investigator decides whether a term is rising (or too early,
    and when to look again); the Decoder only explains rising terms.
+4. **Checklists** (now, experiment): the Scout and the Investigator answer versioned YAML
+   checklists with signals and guide values before deciding. First results:
+   [`experiments/2026-12-checklists-v1`](experiments/2026-12-checklists-v1/README.md).
+   v2 changed only the growth item (it measured how *long* a term had been rising, which
+   the agent treated as a wall; now it measures how *fast*), and added full tracing:
+   [`experiments/2026-12-checklists-v2`](experiments/2026-12-checklists-v2/README.md).
 
 ---
 

@@ -4,25 +4,25 @@ import re
 from datetime import date, timedelta
 from pathlib import Path
 
-from fakes import Env, FakeLLM, ScriptedAgentLLM, tool_call
+from fakes import Env, FakeLLM, ScriptedAgentLLM, item_fields, scout_output, tool_call
 
 from slangking import db
 from slangking.agent_loop import Models
 from slangking.communities import load_communities
 from slangking.graph import Context, build_graph
-from slangking.schemas import SafetyOutput, SafetyVerdict, ScoutOutput, ScoutTerm
+from slangking.schemas import SafetyOutput, SafetyVerdict
 
 DAY = date(2026, 11, 10)
 
 
-def fake_scout(prompt: str) -> ScoutOutput:
+def fake_scout(prompt: str):
     lines = re.findall(r"^\[(\d+)\] (.*)$", prompt, re.M)
     terms = []
     for term in ("context goblin", "evalbaiting", "gptcoin"):
         nums = [int(n) for n, text in lines if term in text.lower()]
         if nums:
-            terms.append(ScoutTerm(term=term, signals=["repeated"], why="new", post_numbers=nums))
-    return ScoutOutput(terms=terms)
+            terms.append((term, nums))
+    return scout_output(terms)
 
 
 def fake_safety(prompt: str) -> SafetyOutput:
@@ -38,6 +38,10 @@ def fake_safety(prompt: str) -> SafetyOutput:
 class FakeInvestigator(ScriptedAgentLLM):
     """Looks at post_history, then: context goblin rising, anything else too early."""
 
+    def __init__(self, checklist):
+        super().__init__()
+        self.checklist = checklist
+
     def invoke(self, messages):
         term = re.search(r'Term: "(.+?)"', messages[1].content).group(1)
         if not any(getattr(m, "type", "") == "tool" for m in messages):
@@ -46,7 +50,8 @@ class FakeInvestigator(ScriptedAgentLLM):
             verdict = "rising" if term == "context goblin" else "too_early"
             self.script = [[tool_call("RisingVerdict", verdict=verdict, kind="new_slang",
                                       reason=f"{term} grows", confidence=0.8,
-                                      recheck_in_days=1)]]  # fmt: skip
+                                      recheck_in_days=1,
+                                      **item_fields(self.checklist))]]  # fmt: skip
         return super().invoke(messages)
 
 
@@ -77,10 +82,14 @@ def _context(env: Env) -> Context:
         bluesky=env.bluesky,
         communities=load_communities(Path("config/communities.yaml")),
         blocklist=env.blocklist,
-        investigator=Models(FakeInvestigator(), nothing, "fake", "fake"),
+        investigator=Models(
+            FakeInvestigator(env.investigator_checklist), nothing, "fake", "fake"
+        ),  # fmt: skip
         decoder=Models(FakeDecoder(), nothing, "fake", "fake"),
         lookups=env.lookups,
         lock=env.lock,
+        scout_checklist=env.scout_checklist,
+        investigator_checklist=env.investigator_checklist,
     )
 
 
@@ -96,6 +105,8 @@ def test_daily_graph_end_to_end() -> None:
     assert state["investigated"] == {"context goblin": "rising", "evalbaiting": "too_early"}
     assert state["decoded"] == {"context goblin": "confidence 0.70"}
     assert state["published"] == {"context goblin": "published"}
+    agents = [r["agent"] for r in db.checklist_runs(env.conn)]
+    assert agents.count("investigator") == 2 and "scout" in agents  # every checklist logged
     [snap] = db.published_on(env.conn, DAY)
     assert snap["meaning"] == "meaning of context goblin" and snap["examples"]
     assert snap["signals"]["posts_per_day"]

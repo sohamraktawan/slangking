@@ -404,6 +404,22 @@ def mock_web_pages(term: str, day: date) -> list[dict]:
     return pages
 
 
+# Google Trends-like search interest (0-100) for words most people already know.
+MOCK_TRENDS: dict[str, int] = {
+    "rizz": 65, "lgtm": 8, "sota": 6, "rlhf": 5, "moe": 4, "yolo run": 1,
+}  # fmt: skip
+
+
+def mock_trends(term: str, day: date) -> int:
+    """Search interest on `day`: known words get a fixed score; a planted term gets none
+    until it goes mainstream, then climbs 10 a day from 20."""
+    planted = PLANTED_BY_TERM.get(term)
+    if planted and planted.mainstream_on():
+        days = (day - planted.mainstream_on()).days
+        return 0 if days < 0 else min(100, 20 + 10 * days)
+    return MOCK_TRENDS.get(term, 0)
+
+
 def mock_arxiv(term: str) -> dict:
     n = MOCK_ARXIV_COUNTS.get(term, 0)
     papers = [{"id": f"2611.{i:05d}", "title": f"{term.title()} for Efficient Models, part {i}"}

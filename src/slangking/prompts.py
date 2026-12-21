@@ -2,18 +2,21 @@
 
 SCOUT_PROMPT = """\
 You scan social media posts from AI Twitter, including posts where people ask what a \
-word means, and list every term that could be a candidate for new slang. Later steps \
-decide whether it really is rising slang, so keep anything that might be: acronyms and \
-product names included.
+word means, and pick out terms that could be new slang. Later steps decide whether a term \
+is really rising slang, so mark a term `candidate` whenever it might be.
 
-A term is a candidate if it is unusual (an odd word, or a known word used in an odd way), \
-unknown to you, repeated across several posts, or asked about ("what does X mean").
+A term is a word or a short phrase (1-3 words), never a whole sentence, written as it \
+appears in the posts. Skip ordinary everyday words.
 
-A term is a word or a short phrase (1-3 words), never a whole sentence. Skip only ordinary \
-everyday words, @handles, hashtags and URLs.
+With the posts you get a PHRASE TABLE computed by code: for each phrase, its novelty (how \
+many times more common it is in our posts this week than in the 4 weeks before; "no \
+history" = we have no older posts yet), posts today and accounts today. Use it for the \
+checklist. You may pick a term that is not in the table; then say so in the evidence of \
+its signal items.
 
-Only return terms that appear in the posts, written as they appear. For each term, list \
-the numbers of the posts that use it. If there are none, return an empty list."""
+For each term you pick: list the numbers of the posts that use it, answer the checklist, \
+then give your verdict (candidate or not_candidate). Include rejected terms only when they \
+were close calls. If nothing stands out, return an empty list."""
 
 SAFETY_PROMPT = """\
 You review candidate slang terms before they appear on a public website.
@@ -26,19 +29,14 @@ INVESTIGATOR_PROMPT = """\
 You decide whether one term is RISING SLANG: new slang (or a new meaning of a word) that \
 more and more different people are starting to use, and that most people don't know yet.
 
-Questions to answer with your tools:
-- Is it used often? Is use increasing day by day? (post_history)
-- Is it used by many different accounts, with new accounts joining? Or by one person or \
-group, or by brand-new accounts posting the same text (spam)? (account_history)
-- Are people asking what it means? (question_history)
-- Is it already mainstream, explained on many web pages? (web_search)
-- Is it already established: a dictionary word, an old acronym, a product, company or \
-model name, or technical jargon from papers? (reference_lookup)
-- How do people react to it? (get_replies on a post id from earlier results)
+Use the checklist below as your guide: it says what to find out and which tool gives each \
+signal. You choose which tools to call. Items without a signal need judgment: \
+reference_lookup and web_search for already_established, the sample posts and get_replies \
+for meaning_clear. If you don't check an item, answer it `skipped`.
 
-Be efficient: call independent tools in the same turn. post_history, question_history and \
-reference_lookup are free; account_history and get_replies use your post budget; \
-web_search is paid, use it at most once. Stop as soon as the evidence is clear.
+Be efficient: call independent tools in the same turn. post_history, question_history, \
+trends_lookup and reference_lookup are free; account_history and get_replies use your post \
+budget; web_search is paid, use it at most once. Stop as soon as the evidence is clear.
 
 Use too_early if it might be rising slang but there is too little history yet, and say in \
 how many days to look again. Finish by calling RisingVerdict."""

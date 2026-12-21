@@ -1,5 +1,6 @@
 """Command-line interface: `uv run slangking --help`."""
 
+import sqlite3
 import threading
 import time
 from datetime import UTC, date, datetime
@@ -10,16 +11,20 @@ import typer
 from slangking import db
 from slangking.agent_loop import Models
 from slangking.budget import BudgetGuard
+from slangking.checklists import Checklist, load_checklist
 from slangking.collector import collect as run_collector
 from slangking.communities import load_communities
 from slangking.config import Provider, Settings, get_settings
 from slangking.decoder import decode as run_decoder
 from slangking.graph import Context, build_graph
 from slangking.investigator import investigate as run_investigator
+from slangking.investigator_tools import SIGNAL_SOURCES as INVESTIGATOR_SIGNALS
 from slangking.llm import get_chat_model
 from slangking.lookups import Lookups, load_domains, make_lookups
 from slangking.safety import load_blocklist
+from slangking.schemas import RisingVerdict, ScoutTermHead, ScoutVerdict
 from slangking.scout import run_scout, same_term
+from slangking.scout_signals import SIGNAL_SOURCES as SCOUT_SIGNALS
 from slangking.sources.mock import FIXED_TERMS, PLANTED_BY_TERM, PLANTED_TERMS, MockSource
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
@@ -131,6 +136,8 @@ def daily(day: DayOpt = None) -> None:
         decoder=_models(settings),
         lookups=_lookups(settings, conn, lock),
         lock=lock,
+        scout_checklist=_scout_checklist(settings),
+        investigator_checklist=_investigator_checklist(settings),
     )
     before = db.last_llm_call_id(conn)
     state = build_graph().invoke({"day": d}, context=context)
@@ -180,7 +187,8 @@ def investigate(term: str, day: DayOpt = None) -> None:
     before = db.last_llm_call_id(conn)
     verdict = run_investigator(
         conn, term, d, _models(settings), x, bluesky, _lookups(settings, conn, lock), lock,
-        settings, load_blocklist(settings.blocklist_path), on_step=_print_step,
+        settings, load_blocklist(settings.blocklist_path), _investigator_checklist(settings),
+        on_step=_print_step,
     )  # fmt: skip
     typer.echo("")
     if verdict is None:
@@ -348,6 +356,7 @@ def scout_eval(
         day=d,
         batch_size=batch_size,
         max_candidates=1000,  # no cap: we want everything it finds
+        checklist=_scout_checklist(settings),
         purpose="scout-eval",
     )
     terms = {c.term for c in found}
@@ -358,6 +367,67 @@ def scout_eval(
     typer.echo(f"  other terms          {', '.join(sorted(terms - present)) or '-'}")
     _print_llm_usage(conn, before)
     conn.close()
+
+
+@app.command("checklist-report")
+def checklist_report(
+    baseline: Annotated[str, typer.Option(help="DB of the run to compare with.")],
+    out: Annotated[str, typer.Option(help="Folder for report.md and the .jsonl exports.")],
+    compare: Annotated[
+        str | None, typer.Option(help="DB of an earlier checklist run, for publish days.")
+    ] = None,
+) -> None:
+    """Mock mode only: a markdown report on the checklist answers, vs a baseline run."""
+    from pathlib import Path
+
+    from slangking.checklist_report import build_report, jsonl, trace_jsonl
+
+    settings = get_settings()
+    if not settings.use_mock_sources:
+        raise typer.BadParameter("checklist-report uses the mock answer key.")
+    conn = db.connect(settings.database)
+    base = sqlite3.connect(f"file:{baseline}?mode=ro", uri=True)  # read-only: never changed
+    base.row_factory = sqlite3.Row
+    other = None
+    if compare:
+        other = sqlite3.connect(f"file:{compare}?mode=ro", uri=True)
+        other.row_factory = sqlite3.Row
+    folder = Path(out)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "report.md").write_text(build_report(conn, base, other))
+    (folder / "checklist_runs.jsonl").write_text(jsonl(conn))
+    (folder / "agent_trace.jsonl").write_text(trace_jsonl(conn))
+    typer.echo(f"Wrote report.md, checklist_runs.jsonl and agent_trace.jsonl in {folder}")
+
+
+@app.command()
+def trace(
+    term: Annotated[str, typer.Option(help="The term, as stored (lowercase).")],
+    out: Annotated[str | None, typer.Option(help="Markdown file; default: print it.")] = None,
+) -> None:
+    """One term's full story: what the Scout, Investigator and Decoder saw, thought and did."""
+    from pathlib import Path
+
+    from slangking.trace_report import term_story
+
+    story = term_story(db.connect(get_settings().database), term.lower())
+    if out:
+        Path(out).write_text(story)
+        typer.echo(f"Wrote {out}")
+    else:
+        typer.echo(story)
+
+
+def _scout_checklist(settings: Settings) -> Checklist:
+    reserved = {"other", *ScoutTermHead.model_fields, *ScoutVerdict.model_fields}
+    return load_checklist(settings.scout_checklist, settings.knobs_path, "scout", SCOUT_SIGNALS,
+                          reserved)  # fmt: skip
+
+
+def _investigator_checklist(settings: Settings) -> Checklist:
+    reserved = {"other", *RisingVerdict.model_fields}
+    return load_checklist(settings.investigator_checklist, settings.knobs_path, "investigator",
+                          INVESTIGATOR_SIGNALS, reserved)  # fmt: skip
 
 
 def _models(settings: Settings) -> Models:

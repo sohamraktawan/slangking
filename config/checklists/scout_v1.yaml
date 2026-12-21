@@ -1,0 +1,26 @@
+# Scout checklist. Each item: name, question, and optionally a signal (a number computed in
+# code before the Scout runs), a knob (its value lives in config/knobs.yaml) and a guide
+# (text shown with the knob; {knob_name} is replaced by its value).
+version: scout_v1
+items:
+  - name: novelty
+    question: "Is it rare in our older posts?"
+    signal: novelty_ratio
+    knob: novelty_min
+    guide: "usually >= {novelty_min}x more frequent this week than before"
+  - name: repeated
+    question: "Does it appear in several posts?"
+    signal: post_count
+    knob: min_posts
+    guide: "usually at least {min_posts} posts today"
+  - name: multiple_accounts
+    question: "Is it used by several accounts?"
+    signal: distinct_accounts
+    knob: min_accounts
+    guide: "usually at least {min_accounts} accounts today"
+  - name: context_clues
+    question: "Do posts ask what it means, or say 'calling it X'?"
+  - name: new_meaning
+    question: "If it's a normal word, is it used in a new way?"
+  - name: not_junk
+    question: "Not a handle, URL, hashtag, product or version number?"

@@ -1,0 +1,36 @@
+# Investigator checklist. Same format as scout_v1.yaml. Here each signal is returned by one
+# of the Investigator's tools; the agent decides which tools to call.
+version: investigator_v1
+items:
+  - name: growth
+    question: "Are mentions going up?"
+    signal: weekly_mentions
+    knob: growth_weeks
+    guide: "rising for about {growth_weeks}+ weeks"
+  - name: new_adopters
+    question: "Are new accounts starting to use it?"
+    signal: new_accounts_this_week
+    knob: min_new_accounts
+    guide: "usually at least {min_new_accounts} new accounts this week"
+  - name: concentration
+    question: "Is it mostly one account or one viral post?"
+    signal: top_account_share
+    knob: max_top_share
+    guide: "over {max_top_share} from the top account = concentrated"
+  - name: persistence
+    question: "Does it show up on many days?"
+    signal: active_days
+    knob: min_active_days
+    guide: "usually on at least {min_active_days} days"
+  - name: already_mainstream
+    question: "Do most people already know it?"
+    signal: google_trends_score
+    knob: mainstream_trends
+    guide: "a score of {mainstream_trends}+ = mainstream"
+  - name: already_established
+    question: "Dictionary word, product, name or standard jargon?"
+  - name: asked_about
+    question: "Are people asking what it means?"
+    signal: question_post_count
+  - name: meaning_clear
+    question: "Can you tell what it means from the posts?"

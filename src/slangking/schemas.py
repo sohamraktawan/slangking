@@ -8,21 +8,22 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-ScoutSignal = Literal["unusual", "unknown", "repeated", "asked_about"]
+# --- Scout --------------------------------------------------------------------------------
+# The Scout's answer per term is generated from its checklist (scout.py: scout_models):
+# ScoutTermHead fields, then one field per checklist item, `other`, then ScoutVerdict fields.
 
 
-class ScoutTerm(BaseModel):
-    term: str = Field(description="The term exactly as it appears in the posts.")
-    signals: list[ScoutSignal] = Field(
-        description="Why it stands out: unusual (odd word or use), unknown (you don't know"
-        " it), repeated (in several posts), asked_about (people ask what it means)."
-    )
-    why: str = Field(description="One short sentence: what makes it a candidate.")
+class ScoutTermHead(BaseModel):
+    term: str = Field(description="The term exactly as it appears in the posts (1-3 words).")
     post_numbers: list[int] = Field(description="Numbers of the posts that use the term.")
 
 
-class ScoutOutput(BaseModel):
-    terms: list[ScoutTerm]
+class ScoutVerdict(BaseModel):
+    verdict: Literal["candidate", "not_candidate"] = Field(
+        description="candidate: could be new slang, worth investigating. not_candidate: not."
+    )
+    confidence: float = Field(ge=0, le=1, description="0-1: how sure you are.")
+    reason: str = Field(description="One short sentence: why.")
 
 
 class SafetyVerdict(BaseModel):
@@ -37,7 +38,10 @@ class SafetyOutput(BaseModel):
 
 
 class RisingVerdict(BaseModel):
-    """The Investigator's answer: is this a rising slang term?"""
+    """The Investigator's answer: is this a rising slang term?
+
+    The answer tool the agent calls is generated from its checklist (investigator.py:
+    verdict_model): one field per checklist item, `other`, then these fields."""
 
     verdict: Literal["rising", "too_early", "not_rising"] = Field(
         description="rising: new slang that is spreading. too_early: maybe, but too little"

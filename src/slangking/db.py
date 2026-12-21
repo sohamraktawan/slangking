@@ -142,6 +142,40 @@ CREATE TABLE IF NOT EXISTS publications (
     UNIQUE (day, term)
 );
 
+-- Every checklist answer (Scout and Investigator), with the checklist version and the knob
+-- values used, so verdicts can be audited and compared across versions. Not public.
+CREATE TABLE IF NOT EXISTS checklist_runs (
+    id                INTEGER PRIMARY KEY,
+    agent             TEXT    NOT NULL,  -- scout | investigator
+    term              TEXT    NOT NULL,
+    day               TEXT    NOT NULL,
+    checklist_version TEXT    NOT NULL,
+    knobs_version     TEXT    NOT NULL,
+    knobs             TEXT    NOT NULL,  -- JSON: the knob values used
+    signals           TEXT    NOT NULL,  -- JSON: the signals the agent saw
+    answers           TEXT    NOT NULL,  -- JSON: the full answer (items, other, verdict, ...)
+    verdict           TEXT    NOT NULL,
+    confidence        REAL    NOT NULL,
+    model             TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL
+);
+
+-- Everything an agent saw and did, step by step: the prompts, its thinking (a summary from
+-- the API), its text, each tool call and its FULL result, and the final answer. One run =
+-- one Scout batch or one Investigator/Decoder term. For reading its reasoning. Not public.
+CREATE TABLE IF NOT EXISTS agent_trace (
+    id          INTEGER PRIMARY KEY,
+    agent       TEXT    NOT NULL,  -- scout | investigator | decoder
+    run_id      TEXT    NOT NULL,  -- e.g. scout:2026-11-05:2, investigator:2026-11-05:yapflation
+    term        TEXT    NOT NULL,  -- '' for a Scout batch (its answer lists the terms)
+    day         TEXT    NOT NULL,
+    step        INTEGER NOT NULL,  -- order within the run
+    kind        TEXT    NOT NULL,  -- system | prompt | thinking | text | tool_call | tool_result
+                                   -- | answer | forced
+    content     TEXT    NOT NULL,  -- JSON
+    created_at  TEXT    NOT NULL
+);
+
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
 CREATE TABLE IF NOT EXISTS lookup_cache (
     id          INTEGER PRIMARY KEY,
@@ -306,6 +340,15 @@ def posts_on(conn: sqlite3.Connection, day: date) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def sample_texts_between(conn: sqlite3.Connection, start: date, end: date) -> list[str]:
+    """Texts of our collected sample from `start` to `end` (inclusive), not agent fetches."""
+    rows = conn.execute(
+        "SELECT text FROM posts WHERE collected_on BETWEEN ? AND ? AND community NOT IN (?, ?)",
+        (start.isoformat(), end.isoformat(), *AGENT_COMMUNITIES),
+    )
+    return [r[0] for r in rows]
+
+
 def known_terms(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute("SELECT term FROM terms")}
 
@@ -378,6 +421,17 @@ def search_posts_text(conn: sqlite3.Connection, term: str, until: date, limit: i
 def _escape_like(s: str) -> str:
     """In LIKE, % and _ are wildcards. Escape them so a term like "10%" is matched literally."""
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def authors_using(conn: sqlite3.Connection, term: str, before: str) -> set[str]:
+    """Accounts of stored posts (any source) containing `term`, collected before `before`."""
+    pattern = "%" + _escape_like(term.lower()) + "%"
+    rows = conn.execute(
+        "SELECT DISTINCT author_handle FROM posts WHERE LOWER(text) LIKE ? ESCAPE '\\'"
+        " AND collected_on < ?",
+        (pattern, before),
+    )
+    return {r[0] for r in rows}
 
 
 def term_row(conn: sqlite3.Connection, term: str) -> dict | None:
@@ -503,6 +557,73 @@ def save_tool_calls(
         ],
     )
     conn.commit()
+
+
+def save_trace(
+    conn: sqlite3.Connection, agent: str, run_id: str, term: str, day: date, steps: list[dict]
+) -> None:
+    """steps: [{"kind": ..., "content": ...}, ...] in order (see agent_loop.trace_steps)."""
+    now = datetime.now(UTC).isoformat()
+    conn.executemany(
+        "INSERT INTO agent_trace (agent, run_id, term, day, step, kind, content, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (agent, run_id, term, day.isoformat(), i, s["kind"], json.dumps(s["content"]), now)
+            for i, s in enumerate(steps)
+        ],
+    )
+    conn.commit()
+
+
+def traces(conn: sqlite3.Connection, run_id: str | None = None) -> list[dict]:
+    """Trace rows in order, content parsed; all of them, or one run."""
+    sql, params = "SELECT * FROM agent_trace", []
+    if run_id:
+        sql, params = sql + " WHERE run_id = ?", [run_id]
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [{**dict(r), "content": json.loads(r["content"])} for r in rows]
+
+
+def save_checklist_run(
+    conn: sqlite3.Connection,
+    agent: str,
+    term: str,
+    day: date,
+    checklist,  # checklists.Checklist (not imported here: db stays free of agent code)
+    signals: dict,
+    answers: dict,
+    model: str,
+) -> None:
+    conn.execute(
+        "INSERT INTO checklist_runs (agent, term, day, checklist_version, knobs_version, knobs,"
+        " signals, answers, verdict, confidence, model, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            agent,
+            term,
+            day.isoformat(),
+            checklist.version,
+            checklist.knobs_version,
+            json.dumps(checklist.knobs),
+            json.dumps(signals),
+            json.dumps(answers),
+            answers["verdict"],
+            answers["confidence"],
+            model,
+            datetime.now(UTC).isoformat(),
+        ),
+    )
+    conn.commit()
+
+
+def checklist_runs(conn: sqlite3.Connection, agent: str | None = None) -> list[dict]:
+    sql, params = "SELECT * FROM checklist_runs", []
+    if agent:
+        sql, params = sql + " WHERE agent = ?", [agent]
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [
+        {**dict(r), **{k: json.loads(r[k]) for k in ("knobs", "signals", "answers")}} for r in rows
+    ]
 
 
 # --- Publications (what the website shows) ----------------------------------------------------

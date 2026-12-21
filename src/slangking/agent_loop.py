@@ -41,6 +41,7 @@ class LoopState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_messages]
     rounds: int  # how many times the agent node has run
     answer: Any  # the answer schema instance, or None; set by finish / force
+    forced: str  # set by force only: its thinking summary ('' if none), for the trace
 
 
 @dataclass
@@ -92,7 +93,7 @@ def build_agent_loop(
         prompt = transcript(state["messages"]) + "\n\n" + FINAL_ANSWER_PROMPT
         reply = ask_structured(models.conclude, answer_schema, system_prompt, prompt)
         log_call(conn, models, f"{purpose}_final", reply.usage, reply.latency_ms)
-        return {"answer": reply.parsed}
+        return {"answer": reply.parsed, "forced": thinking_text(reply.raw)}
 
     g = StateGraph(LoopState)
     g.add_node("agent", agent)
@@ -145,6 +146,48 @@ def transcript(messages: list[BaseMessage]) -> str:
         elif m.type == "tool":
             lines.append(f"Result: {m.text}")
     return "\n".join(lines)
+
+
+def thinking_text(message: BaseMessage | None) -> str:
+    """The thinking summary in a Claude message ('' if none: other providers, or none sent).
+    LangChain keeps it as {"type": "thinking", "thinking": "..."} blocks in .content."""
+    if message is None or not isinstance(message.content, list):
+        return ""
+    return "\n".join(
+        b.get("thinking", "")
+        for b in message.content
+        if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking")
+    )
+
+
+def trace_steps(system_prompt: str, final: dict, answer_name: str) -> list[dict]:
+    """A finished loop as trace rows, in order: the system prompt, the first message, then per
+    agent turn its thinking, text and tool calls, each FULL tool result, and the answer
+    (or the forced answer, when the agent didn't give one itself)."""
+    steps = [{"kind": "system", "content": system_prompt}]
+    for m in final["messages"]:
+        if m.type == "human":
+            steps.append({"kind": "prompt", "content": m.text})
+        elif m.type == "ai":
+            if thinking := thinking_text(m):
+                steps.append({"kind": "thinking", "content": thinking})
+            if m.text:
+                steps.append({"kind": "text", "content": m.text})
+            for c in m.tool_calls:
+                kind = "answer" if c["name"] == answer_name else "tool_call"
+                steps.append({"kind": kind, "content": {"tool": c["name"], "args": c["args"]}})
+        elif m.type == "tool":
+            steps.append({"kind": "tool_result", "content": {"tool": m.name, "result": m.text}})
+    if "forced" in final:
+        answer = final["answer"].model_dump() if final["answer"] is not None else None
+        steps.append({"kind": "forced", "content": {"thinking": final["forced"], "answer": answer}})
+    return steps
+
+
+def save_trace(conn, agent: str, term: str, day, system_prompt: str, final: dict,
+               answer_name: str) -> None:  # fmt: skip
+    steps = trace_steps(system_prompt, final, answer_name)
+    db.save_trace(conn, agent, f"{agent}:{day.isoformat()}:{term}", term, day, steps)
 
 
 def tool_call_log(messages: list[BaseMessage]) -> list[dict]:

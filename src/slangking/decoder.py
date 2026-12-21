@@ -13,7 +13,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 
 from slangking import db
-from slangking.agent_loop import Models, build_agent_loop, run_loop, tool_call_log
+from slangking.agent_loop import Models, build_agent_loop, run_loop, save_trace, tool_call_log
 from slangking.budget import BudgetGuard
 from slangking.config import Settings
 from slangking.decoder_tools import COMMUNITY, Evidence, make_tools
@@ -51,6 +51,7 @@ def decode(
     )
     final = run_loop(graph, term, first_message(conn, term, day, settings), on_step)
     db.save_tool_calls(conn, "decoder", term, day, tool_call_log(final["messages"]))
+    save_trace(conn, "decoder", term, day, DECODER_PROMPT, final, "Decoding")
 
     answer: Decoding | None = final["answer"]
     if answer is None or not evidence.seen or not answer.meaning.strip():
