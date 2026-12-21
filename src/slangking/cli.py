@@ -372,12 +372,15 @@ def scout_eval(
 @app.command("checklist-report")
 def checklist_report(
     baseline: Annotated[str, typer.Option(help="DB of the run to compare with.")],
-    out: Annotated[str, typer.Option(help="Folder for report.md and checklist_runs.jsonl.")],
+    out: Annotated[str, typer.Option(help="Folder for report.md and the .jsonl exports.")],
+    compare: Annotated[
+        str | None, typer.Option(help="DB of an earlier checklist run, for publish days.")
+    ] = None,
 ) -> None:
     """Mock mode only: a markdown report on the checklist answers, vs a baseline run."""
     from pathlib import Path
 
-    from slangking.checklist_report import build_report, jsonl
+    from slangking.checklist_report import build_report, jsonl, trace_jsonl
 
     settings = get_settings()
     if not settings.use_mock_sources:
@@ -385,11 +388,34 @@ def checklist_report(
     conn = db.connect(settings.database)
     base = sqlite3.connect(f"file:{baseline}?mode=ro", uri=True)  # read-only: never changed
     base.row_factory = sqlite3.Row
+    other = None
+    if compare:
+        other = sqlite3.connect(f"file:{compare}?mode=ro", uri=True)
+        other.row_factory = sqlite3.Row
     folder = Path(out)
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "report.md").write_text(build_report(conn, base))
+    (folder / "report.md").write_text(build_report(conn, base, other))
     (folder / "checklist_runs.jsonl").write_text(jsonl(conn))
-    typer.echo(f"Wrote {folder / 'report.md'} and {folder / 'checklist_runs.jsonl'}")
+    (folder / "agent_trace.jsonl").write_text(trace_jsonl(conn))
+    typer.echo(f"Wrote report.md, checklist_runs.jsonl and agent_trace.jsonl in {folder}")
+
+
+@app.command()
+def trace(
+    term: Annotated[str, typer.Option(help="The term, as stored (lowercase).")],
+    out: Annotated[str | None, typer.Option(help="Markdown file; default: print it.")] = None,
+) -> None:
+    """One term's full story: what the Scout, Investigator and Decoder saw, thought and did."""
+    from pathlib import Path
+
+    from slangking.trace_report import term_story
+
+    story = term_story(db.connect(get_settings().database), term.lower())
+    if out:
+        Path(out).write_text(story)
+        typer.echo(f"Wrote {out}")
+    else:
+        typer.echo(story)
 
 
 def _scout_checklist(settings: Settings) -> Checklist:

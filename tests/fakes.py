@@ -76,7 +76,7 @@ def investigator_checklist():
     from slangking.checklists import load_checklist
     from slangking.investigator_tools import SIGNAL_SOURCES
 
-    return load_checklist(Path("config/checklists/investigator_v1.yaml"),
+    return load_checklist(Path("config/checklists/investigator_v2.yaml"),
                           Path("config/knobs.yaml"), "investigator", SIGNAL_SOURCES)  # fmt: skip
 
 

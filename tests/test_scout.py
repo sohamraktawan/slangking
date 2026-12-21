@@ -149,7 +149,7 @@ def test_every_checklist_answer_is_logged_but_only_candidates_go_on() -> None:
     assert scout(conn, llm, 150, 30) == []
     [run] = db.checklist_runs(conn, "scout")
     assert run["term"] == "rizz" and run["verdict"] == "not_candidate"
-    assert run["checklist_version"] == "scout_v1" and run["knobs_version"] == "knobs_v1"
+    assert run["checklist_version"] == "scout_v1" and run["knobs_version"] == "knobs_v2"
     assert run["knobs"] == {"novelty_min": 5, "min_posts": 3, "min_accounts": 2}
     assert run["signals"]["post_count"] == 1 and run["signals"]["novelty_ratio"] is None
     assert run["answers"]["novelty"] == "yes" and run["answers"]["novelty_evidence"] == "test"
@@ -160,3 +160,13 @@ def test_the_prompt_has_the_checklist_and_the_phrase_table() -> None:
     llm = FakeLLM(lambda _: scout_output([]))
     scout(conn, llm, 150, 30)
     assert "context goblin: novelty no history, 1 posts, 1 accounts" in llm.prompts[0]
+
+
+def test_each_batch_is_traced() -> None:
+    conn = _conn_with([_post(1, "context goblin", "a"), _post(2, "rizz", "b")])
+    scout(conn, FakeLLM(_finds("rizz", verdict="not_candidate")), 1, 30)  # 2 batches
+    rows = db.traces(conn)
+    assert {r["run_id"] for r in rows} == {f"scout:{DAY}:1", f"scout:{DAY}:2"}
+    first = [r for r in rows if r["run_id"] == f"scout:{DAY}:1"]
+    assert [r["kind"] for r in first] == ["system", "prompt", "answer"]
+    assert "PHRASE TABLE" in first[1]["content"]

@@ -3,11 +3,12 @@
 from datetime import date, timedelta
 
 from fakes import Env, FakeLLM, ScriptedAgentLLM, item_fields, rising_verdict, tool_call
+from langchain_core.messages import AIMessage, HumanMessage
 
 from slangking import db
-from slangking.agent_loop import Models
+from slangking.agent_loop import Models, thinking_text, trace_steps
 from slangking.investigator import investigate
-from slangking.investigator_tools import Probe, make_tools, weekly_sums
+from slangking.investigator_tools import Probe, growth_ratio, make_tools, weekly_sums
 
 DAY = date(2026, 11, 10)
 
@@ -162,7 +163,7 @@ def test_the_checklist_is_logged_with_version_knobs_and_signals() -> None:
                         " it rising anyway")]]  # fmt: skip
     verdict, _, _ = _run(env, "context goblin", *script)
     [run] = db.checklist_runs(env.conn, "investigator")
-    assert run["checklist_version"] == "investigator_v1" and run["knobs_version"] == "knobs_v1"
+    assert run["checklist_version"] == "investigator_v2" and run["knobs_version"] == "knobs_v2"
     assert run["knobs"]["max_top_share"] == 0.5
     assert run["signals"]["weekly_mentions"] and "active_days" in run["signals"]
     assert run["verdict"] == "rising"  # it went against the growth guide: saved as given
@@ -199,3 +200,65 @@ def test_public_text_names_no_one() -> None:
     text = "@tensor_tess and lazy_agent4 wrote most; ok"
     assert public_text(text, {"lazy_agent4"}, words) == "someone and someone wrote most; ok"
     assert public_text("a badword here", set(), words) == "(hidden: matched the word list)"
+
+
+def test_growth_ratio_is_this_week_vs_last_week() -> None:
+    assert growth_ratio([0] * 27 + [30]) == 31.0  # brand new: +1 smoothing, no division by 0
+    assert growth_ratio([5] * 14) == 1.0  # flat
+    assert growth_ratio([10] * 7 + [5] * 7) == 0.5  # falling
+
+
+def test_post_history_returns_growth_ratio() -> None:
+    env = Env()
+    tools, probe = _tools(env)
+    out = tools["post_history"].invoke({"term": "context goblin"})
+    assert "growth_ratio" in out and probe.signals["growth_ratio"] > 2
+
+
+# --- trace ---------------------------------------------------------------------------------
+
+
+def test_the_whole_run_is_traced_with_full_tool_results() -> None:
+    env = Env()
+    script = [[tool_call("post_history", term="context goblin")], [_verdict()]]
+    _run(env, "context goblin", *script)
+    rows = db.traces(env.conn, f"investigator:{DAY}:context goblin")
+    kinds = [r["kind"] for r in rows]
+    assert kinds == ["system", "prompt", "tool_call", "tool_result", "answer"]
+    assert "CHECKLIST" in rows[0]["content"] and 'Term: "context goblin"' in rows[1]["content"]
+    result = rows[3]["content"]["result"]
+    assert len(result) > 500 and "growth_ratio" in result  # full, not cut to 500 chars
+    assert rows[4]["content"]["args"]["verdict"] == "rising"
+
+
+def test_a_forced_answer_is_traced() -> None:
+    env = Env()
+    forced = rising_verdict(verdict="not_rising", kind="jargon", reason="papers", confidence=0.9)
+    _run(env, "sparse grafting", "I think it's jargon.", conclude=lambda _: forced)
+    rows = db.traces(env.conn)
+    assert [r["kind"] for r in rows][-2:] == ["text", "forced"]
+    assert rows[-1]["content"]["answer"]["kind"] == "jargon"
+
+
+def test_thinking_blocks_become_trace_rows() -> None:
+    msg = AIMessage(
+        [{"type": "thinking", "thinking": "It doubled in 3 days.", "signature": "s"},
+         {"type": "text", "text": "Checking accounts."}],
+        tool_calls=[tool_call("account_history", term="x")],
+    )  # fmt: skip
+    assert thinking_text(msg) == "It doubled in 3 days."
+    steps = trace_steps("sys", {"messages": [HumanMessage("go"), msg], "answer": None}, "V")
+    assert [s["kind"] for s in steps] == ["system", "prompt", "thinking", "text", "tool_call"]
+
+
+def test_term_story_shows_tool_calls_results_and_answer() -> None:
+    from slangking.trace_report import term_story
+
+    env = Env()
+    script = [[tool_call("post_history", term="context goblin")], [_verdict()]]
+    _run(env, "context goblin", *script)
+    story = term_story(env.conn, "context goblin")
+    assert "### Investigator" in story and "**Calls `post_history`**" in story
+    assert "growth_ratio" in story and "| growth | yes |" in story
+    assert "System prompt 1" in story and "CHECKLIST" in story  # printed once, in the appendix
+    assert "Never a candidate" in term_story(env.conn, "nope")

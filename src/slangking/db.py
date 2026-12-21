@@ -160,6 +160,22 @@ CREATE TABLE IF NOT EXISTS checklist_runs (
     created_at        TEXT    NOT NULL
 );
 
+-- Everything an agent saw and did, step by step: the prompts, its thinking (a summary from
+-- the API), its text, each tool call and its FULL result, and the final answer. One run =
+-- one Scout batch or one Investigator/Decoder term. For reading its reasoning. Not public.
+CREATE TABLE IF NOT EXISTS agent_trace (
+    id          INTEGER PRIMARY KEY,
+    agent       TEXT    NOT NULL,  -- scout | investigator | decoder
+    run_id      TEXT    NOT NULL,  -- e.g. scout:2026-11-05:2, investigator:2026-11-05:yapflation
+    term        TEXT    NOT NULL,  -- '' for a Scout batch (its answer lists the terms)
+    day         TEXT    NOT NULL,
+    step        INTEGER NOT NULL,  -- order within the run
+    kind        TEXT    NOT NULL,  -- system | prompt | thinking | text | tool_call | tool_result
+                                   -- | answer | forced
+    content     TEXT    NOT NULL,  -- JSON
+    created_at  TEXT    NOT NULL
+);
+
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
 CREATE TABLE IF NOT EXISTS lookup_cache (
     id          INTEGER PRIMARY KEY,
@@ -541,6 +557,31 @@ def save_tool_calls(
         ],
     )
     conn.commit()
+
+
+def save_trace(
+    conn: sqlite3.Connection, agent: str, run_id: str, term: str, day: date, steps: list[dict]
+) -> None:
+    """steps: [{"kind": ..., "content": ...}, ...] in order (see agent_loop.trace_steps)."""
+    now = datetime.now(UTC).isoformat()
+    conn.executemany(
+        "INSERT INTO agent_trace (agent, run_id, term, day, step, kind, content, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (agent, run_id, term, day.isoformat(), i, s["kind"], json.dumps(s["content"]), now)
+            for i, s in enumerate(steps)
+        ],
+    )
+    conn.commit()
+
+
+def traces(conn: sqlite3.Connection, run_id: str | None = None) -> list[dict]:
+    """Trace rows in order, content parsed; all of them, or one run."""
+    sql, params = "SELECT * FROM agent_trace", []
+    if run_id:
+        sql, params = sql + " WHERE run_id = ?", [run_id]
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [{**dict(r), "content": json.loads(r["content"])} for r in rows]
 
 
 def save_checklist_run(

@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from pydantic import BaseModel
 
 from slangking import db
-from slangking.agent_loop import Models, build_agent_loop, run_loop, tool_call_log
+from slangking.agent_loop import Models, build_agent_loop, run_loop, save_trace, tool_call_log
 from slangking.budget import BudgetGuard
 from slangking.checklists import Checklist, answer_model, fields_of, render
 from slangking.config import Settings
@@ -51,6 +51,7 @@ def investigate(
     """Investigate one term, save the verdict and its checklist, and set the term's status.
     None = no answer."""
     probe = Probe(posts_left=settings.investigator_posts_per_term)
+    system_prompt = INVESTIGATOR_PROMPT + "\n\n" + render(checklist)
     graph = build_agent_loop(
         conn,
         models,
@@ -58,11 +59,12 @@ def investigate(
         verdict_model(checklist),
         lambda: probe.posts_left > 0,
         settings.investigator_max_rounds,
-        INVESTIGATOR_PROMPT + "\n\n" + render(checklist),
+        system_prompt,
         "investigator",
     )
     final = run_loop(graph, term, first_message(conn, term, day, settings), on_step)
     db.save_tool_calls(conn, "investigator", term, day, tool_call_log(final["messages"]))
+    save_trace(conn, "investigator", term, day, system_prompt, final, "RisingVerdict")
 
     verdict = final["answer"]
     if verdict is None:

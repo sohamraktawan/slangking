@@ -80,6 +80,7 @@ src/slangking/
 ├── lookups.py             web search, Wikipedia/Wikidata, arXiv (mock + live), cached
 ├── graph.py               the daily LangGraph graph that connects everything
 ├── checklist_report.py    experiment report: checklist answers vs a baseline run (mock)
+├── trace_report.py        one term's full story from agent_trace (`slangking trace`)
 ├── api.py                 FastAPI, read-only JSON API
 ├── web/index.html         the web page (plain HTML + JS)
 └── cli.py                 every command (`uv run slangking --help`)
@@ -180,19 +181,20 @@ START → agent → route?
 Threads and SQLite: one Python `sqlite3` connection must not be used by two threads at
 once. The tools share **one lock** around DB access; lookups take it only around their own
 DB access, so network calls still run in parallel. Every tool call and (the start of) its
-result is saved in `agent_tool_calls`.
+result is saved in `agent_tool_calls`; the whole run (prompts, thinking, every tool call
+with its full result, the answer) in `agent_trace`.
 
 ### Investigator (`investigator.py`, `investigator_tools.py`): is it rising slang?
 
 The first message already contains, for free: today's Scout reason, our own history (first
 seen, days the Scout found it) and any earlier verdict. The system prompt ends with the
-**Investigator checklist**, generated from `config/checklists/investigator_v1.yaml`: each
+**Investigator checklist**, generated from `config/checklists/investigator_v2.yaml`: each
 item, its signal, **which tool returns that signal**, and its guide value. The agent uses
 it to choose tools; items it doesn't check are answered `skipped`.
 
 | Checklist item | Signal | From |
 |---|---|---|
-| growth | `weekly_mentions` (7-day sums, last = this week) | `post_history` |
+| growth | `growth_ratio` = (last 7 days + 1) ÷ (the 7 days before + 1); `weekly_mentions` is also shown | `post_history` |
 | new_adopters | `new_accounts_this_week` (sampled this week, never seen before: sampled earlier or stored) | `account_history` |
 | concentration | `top_account_share` | `account_history` |
 | persistence | `active_days` | `post_history` |
@@ -287,6 +289,7 @@ http(s) URLs, bar charts for posts and questions per day.
 | `publications` | publish | the daily published lists: one public snapshot per term | **yes** |
 | `lookup_cache` | lookups | cached web / entity / arXiv results | no |
 | `checklist_runs` | Scout, investigator | every checklist answer: checklist + knobs version, knob values, signals, the full answer, verdict, confidence | no |
+| `agent_trace` | Scout, investigator, decoder | every step of every run, in order: system prompt, prompt, thinking summary, text, tool calls, full tool results, answer (or forced answer) | no |
 
 Plain SQL, `CREATE TABLE IF NOT EXISTS`, no migrations yet (local DBs are rebuildable).
 Mock runs use `data/slangking.mock.db`. Posts the agents fetch are tagged with their
@@ -348,7 +351,9 @@ sentences or kept a `$` (cashtag); the prompt now asks for 1–3 word terms and 
 ## 11. The LLM layer (`llm.py`)
 
 - `get_chat_model(settings, effort=None)`: Anthropic, OpenAI or `local` (OpenAI-compatible
-  server via `LLM_BASE_URL`). `effort` is Anthropic-only.
+  server via `LLM_BASE_URL`). `effort` is Anthropic-only. With `TRACE_THINKING` (default
+  on), Anthropic models return a summary of their thinking (`display: "summarized"`; the
+  default "omitted" returns it empty). Same cost; it is saved in `agent_trace`.
 - `ask_structured(llm, Schema, system, user)`: structured output plus token usage and
   latency (Scout, safety, the forced final answer).
 - `SAFETY_LLM_PROVIDER` / `SAFETY_LLM_MODEL`: planned fine-tuned small safety model.
@@ -403,7 +408,7 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 
 | Group | Settings |
 |---|---|
-| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
+| LLM | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `TRACE_THINKING`, `SAFETY_LLM_PROVIDER`, `SAFETY_LLM_MODEL` |
 | Sources | `USE_MOCK_SOURCES`, `COMMUNITIES_PATH`, `X_DAILY_POST_CAP`, `X_COST_PER_POST`, `BLUESKY_DAILY_POST_CAP` |
 | Scout + safety | `SCOUT_BATCH_SIZE`, `MAX_CANDIDATES_PER_DAY`, `BLOCKLIST_PATH` |
 | Checklists | `SCOUT_CHECKLIST`, `INVESTIGATOR_CHECKLIST`, `KNOBS_PATH` (knob values: `config/knobs.yaml`) |
@@ -428,7 +433,8 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 | `slangking published [--date]` | the day's published list |
 | `slangking lookup web\|entity\|arxiv "<term>" [--live]` | one lookup, to check the services |
 | `slangking scout-eval [--date] [--batch-size]` | mock only: planted terms found by the Scout |
-| `slangking checklist-report --baseline <db> --out <folder>` | mock only: report on the checklist answers vs a baseline run, plus a JSONL export |
+| `slangking checklist-report --baseline <db> --out <folder> [--compare <db>]` | mock only: report on the checklist answers vs a baseline run (and publish days vs an earlier checklist run), plus JSONL exports of `checklist_runs` and `agent_trace` |
+| `slangking trace --term <term> [--out file.md]` | one term's full story: what each agent saw, thought and did |
 | `slangking serve [--port]` | web page + JSON API (docs at `/docs`) |
 | `slangking ping` / `init-db` | check the LLM / create the database |
 
@@ -448,6 +454,9 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 4. **Checklists** (now, experiment): the Scout and the Investigator answer versioned YAML
    checklists with signals and guide values before deciding. First results:
    [`experiments/2026-12-checklists-v1`](experiments/2026-12-checklists-v1/README.md).
+   v2 changed only the growth item (it measured how *long* a term had been rising, which
+   the agent treated as a wall; now it measures how *fast*), and added full tracing:
+   [`experiments/2026-12-checklists-v2`](experiments/2026-12-checklists-v2/README.md).
 
 ---
 

@@ -107,11 +107,15 @@ compares them with. Knobs are guidance, not rules: the agent decides and explain
 goes against one. The prompt text and the answer schema are generated from the YAML, so
 adding an item is a file edit. Every answer is logged in `checklist_runs` with the
 checklist version and knob values. First experiment:
-[`docs/experiments/2026-12-checklists-v1`](docs/experiments/2026-12-checklists-v1/README.md).
+[`docs/experiments/2026-12-checklists-v1`](docs/experiments/2026-12-checklists-v1/README.md);
+v2 (a fixed growth item, full traces and case studies):
+[`docs/experiments/2026-12-checklists-v2`](docs/experiments/2026-12-checklists-v2/README.md).
 
 Both agents run one hand-built LangGraph loop (`agent_loop.py`) and give their final answer
 as a tool call, so no extra LLM call is needed. Every LLM call's tokens are logged to
-`llm_calls`, every tool call to `agent_tool_calls`.
+`llm_calls`, every tool call to `agent_tool_calls`, and every step of every agent run
+(prompts, thinking summary, tool calls with full results, answer) to `agent_trace`;
+`slangking trace --term <term>` prints one term's full story.
 
 The word list in `config/blocklist.txt` is the English list from
 [LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
@@ -186,6 +190,7 @@ src/slangking/
 ├── schemas.py      # Pydantic shapes the LLM must answer in
 ├── prompts.py      # system prompts (checklist part generated)
 ├── checklists.py   # YAML checklists -> prompt text + answer schema; startup checks
+├── trace_report.py # one term's full story from agent_trace
 ├── scout_signals.py # the Scout's signals: phrases, counts, novelty (code, before the LLM)
 ├── scout.py        # Scout: finds candidate terms (one LLM step)
 ├── safety.py       # word list + LLM safety check

@@ -35,7 +35,11 @@ def guide_answer(item: str, signals: dict, knobs: dict) -> str | None:
         "novelty": lambda: s["novelty_ratio"] >= k["novelty_min"],
         "repeated": lambda: s["post_count"] >= k["min_posts"],
         "multiple_accounts": lambda: s["distinct_accounts"] >= k["min_accounts"],
-        "growth": lambda: _rising_weeks(s["weekly_mentions"]) >= k["growth_weeks"],
+        "growth": lambda: (
+            s["growth_ratio"] >= k["min_growth_ratio"]  # v2
+            if "min_growth_ratio" in k
+            else _rising_weeks(s["weekly_mentions"]) >= k["growth_weeks"]  # v1
+        ),
         "new_adopters": lambda: s["new_accounts_this_week"] >= k["min_new_accounts"],
         "concentration": lambda: s["top_account_share"] > k["max_top_share"],
         "persistence": lambda: s["active_days"] >= k["min_active_days"],
@@ -57,13 +61,18 @@ def _rising_weeks(weekly: list[int]) -> int:
     return n
 
 
-def build_report(conn: sqlite3.Connection, base: sqlite3.Connection) -> str:
+def build_report(
+    conn: sqlite3.Connection, base: sqlite3.Connection, compare: sqlite3.Connection | None = None
+) -> str:
+    """compare: an earlier checklist run (e.g. v1), for a publish-day comparison."""
     runs = [_row(r) for r in conn.execute("SELECT * FROM checklist_runs ORDER BY id")]
     scout = [r for r in runs if r["agent"] == "scout"]
     inv = [r for r in runs if r["agent"] == "investigator"]
     out = ["# Checklist run: generated tables", ""]
     out += _versions(runs)
     out += _answer_key_table(conn, base)
+    if compare is not None:
+        out += _publish_days(conn, base, compare)
     out += _all_terms(conn, base)
     out += _cost(conn, base)
     out += _scout_section(conn, scout)
@@ -74,6 +83,11 @@ def build_report(conn: sqlite3.Connection, base: sqlite3.Connection) -> str:
     out += _tool_use(conn, inv)
     out += _cases(inv)
     return "\n".join(out) + "\n"
+
+
+def trace_jsonl(conn: sqlite3.Connection) -> str:
+    rows = [dict(r) for r in conn.execute("SELECT * FROM agent_trace ORDER BY id")]
+    return "".join(json.dumps({**r, "content": json.loads(r["content"])}) + "\n" for r in rows)
 
 
 def jsonl(conn: sqlite3.Connection) -> str:
@@ -138,6 +152,33 @@ def _answer_key_table(conn: sqlite3.Connection, base: sqlite3.Connection) -> lis
         " not_rising trap, and as right for vibe fork, which starts on day 21.)",
         "",
     ]
+
+
+def _publish_days(
+    conn: sqlite3.Connection, base: sqlite3.Connection, compare: sqlite3.Connection
+) -> list[str]:
+    """First publish day of each answer-key term expected to rise, in the three runs."""
+    runs = (("baseline", base), ("earlier checklist run", compare), ("this run", conn))
+    lines = [
+        "## First publish day: baseline vs the earlier checklist run vs this run",
+        "",
+        "| Term | " + " | ".join(name for name, _ in runs) + " |",
+        "|---|---|---|---|",
+    ]
+    for key, expected in answer_key().items():
+        if expected_verdict(expected) != "rising":
+            continue
+        cells = []
+        for _, c in runs:
+            days = [
+                r[0]
+                for t in _match(c, key)
+                for r in c.execute("SELECT MIN(day) FROM publications WHERE term = ?", (t,))
+                if r[0]
+            ]
+            cells.append(min(days)[5:] if days else "-")
+        lines.append(f"| {key} | " + " | ".join(cells) + " |")
+    return lines + [""]
 
 
 def _all_terms(conn: sqlite3.Connection, base: sqlite3.Connection) -> list[str]:

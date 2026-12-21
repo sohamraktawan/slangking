@@ -21,6 +21,7 @@ from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field, create_model
 
 from slangking import db
+from slangking.agent_loop import thinking_text
 from slangking.checklists import Checklist, answer_model, fields_of, item_answers, render
 from slangking.llm import ask_structured
 from slangking.prompts import SCOUT_PROMPT
@@ -98,7 +99,7 @@ def run_scout(
     system = SCOUT_PROMPT + "\n\n" + render(checklist)
 
     found: dict[str, Candidate] = {}
-    for start in range(0, len(texts), batch_size):
+    for batch_no, start in enumerate(range(0, len(texts), batch_size), 1):
         batch = texts[start : start + batch_size]
         table = stats.table(batch, TABLE_SIZE)
         prompt = (
@@ -116,6 +117,13 @@ def run_scout(
             input_tokens=reply.input_tokens,
             output_tokens=reply.output_tokens,
         )
+        steps = [{"kind": "system", "content": system}, {"kind": "prompt", "content": prompt}]
+        if thinking := thinking_text(reply.raw):
+            steps.append({"kind": "thinking", "content": thinking})
+        answer = reply.parsed.model_dump() if reply.parsed is not None else None
+        steps.append({"kind": "answer", "content": answer})
+        run_id = f"{purpose}:{day.isoformat()}:{batch_no}"
+        db.save_trace(conn, purpose, run_id, "", day, steps)
         if reply.parsed is None:
             continue  # the answer didn't fit the schema; skip this batch, don't crash
 

@@ -2,7 +2,7 @@
 # They are guidance, not rules: the agent makes the decision and must explain in its
 # evidence when it goes against one. Change a value here; no prompt or code changes needed.
 # Bump `version` when you change a value, so logged checklist runs stay comparable.
-version: knobs_v1
+version: knobs_v2  # v2: growth_weeks -> min_growth_ratio (investigator_v2)
 
 scout:
   novelty_min: 5        # this week's share of our posts vs the 4 weeks before
@@ -10,7 +10,7 @@ scout:
   min_accounts: 2       # distinct accounts using it today
 
 investigator:
-  growth_weeks: 2       # weeks of rising mentions
+  min_growth_ratio: 2   # this week's mentions vs last week's (growth_ratio)
   min_new_accounts: 3   # accounts new to the term this week
   max_top_share: 0.5    # top account's share of mentions; above = concentrated
   min_active_days: 5    # days with at least one mention

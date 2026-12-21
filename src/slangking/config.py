@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://localhost:11434/v1"  # local server (Ollama's default)
     anthropic_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
+    # Claude thinks either way (billed the same); this only returns a readable summary of it,
+    # saved in agent_trace so you can read each agent's reasoning. Anthropic only.
+    trace_thinking: bool = True
 
     # --- Sources ---
     use_mock_sources: bool = True  # fake X/Bluesky posts until real keys are set up
@@ -48,7 +51,7 @@ class Settings(BaseSettings):
     # --- Checklists (Scout + Investigator) ---
     # Versioned YAML checklists; knob values (guide values, not rules) in one file.
     scout_checklist: Path = Path("config/checklists/scout_v1.yaml")
-    investigator_checklist: Path = Path("config/checklists/investigator_v1.yaml")
+    investigator_checklist: Path = Path("config/checklists/investigator_v2.yaml")
     knobs_path: Path = Path("config/knobs.yaml")
 
     # --- Investigator: is it rising slang? ---

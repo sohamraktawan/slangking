@@ -13,7 +13,7 @@ How the code is built: `docs/ARCHITECTURE.md`. Keep it up to date when a stage c
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 5: the pipeline is collector → Scout → safety → Investigator (is it rising? rising / too_early / not_rising) → Decoder (what does it mean?) → publish → website, done on mock data. Next (only when asked): Lifecycle Manager (owns the watchlist of published words, re-checks them on X and Bluesky, adds to each published list), Website Manager, Improver. Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts; evals and confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged. (Update this line as stages are completed.)
+Stage 5: the pipeline is collector → Scout → safety → Investigator (is it rising? rising / too_early / not_rising) → Decoder (what does it mean?) → publish → website, done on mock data. The Scout and Investigator answer YAML checklists (now `scout_v1` + `investigator_v2`); every agent step is traced in `agent_trace` (see docs/experiments/2026-12-checklists-v2). Next (only when asked): Lifecycle Manager (owns the watchlist of published words, re-checks them on X and Bluesky, adds to each published list), Website Manager, Improver. Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts; evals and confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged. (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+

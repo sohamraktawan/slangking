@@ -21,9 +21,9 @@ def _write(tmp_path: Path, items: str, knobs: str = "version: k1\nscout: {a_min:
 
 def test_the_shipped_checklists_load() -> None:
     scout, inv = scout_checklist(), investigator_checklist()
-    assert scout.version == "scout_v1" and inv.version == "investigator_v1"
+    assert scout.version == "scout_v1" and inv.version == "investigator_v2"
     assert scout.knobs == {"novelty_min": 5, "min_posts": 3, "min_accounts": 2}
-    assert inv.knobs["max_top_share"] == 0.5 and inv.knobs_version == "knobs_v1"
+    assert inv.knobs["max_top_share"] == 0.5 and inv.knobs_version == "knobs_v2"
     assert "unknown" not in render(scout).lower()  # novelty replaced "unknown to the model"
 
 
@@ -62,7 +62,7 @@ def test_the_schema_puts_items_before_the_verdict() -> None:
     fields = {n: "maybe" for n in names if n not in ("other", "verdict")}
     with pytest.raises(ValidationError):  # only yes / no / unclear / skipped
         model(**fields, other="", verdict="v")
-    assert "Guide: rising for about 2+ weeks." in str(model.model_json_schema())
+    assert "Guide: usually this week >= 2x last week." in str(model.model_json_schema())
 
 
 def test_adding_an_item_is_a_yaml_edit_only(tmp_path) -> None:

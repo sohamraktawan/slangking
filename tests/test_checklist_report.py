@@ -11,6 +11,9 @@ def test_guide_answer() -> None:
     assert guide_answer("concentration", {"top_account_share": 0.8}, KNOBS) == "yes"
     assert guide_answer("novelty", {"novelty_ratio": None}, KNOBS) is None  # no history
     assert guide_answer("growth", {}, KNOBS) is None  # tool not called
+    v2 = {"min_growth_ratio": 2}
+    assert guide_answer("growth", {"growth_ratio": 31.0}, v2) == "yes"
+    assert guide_answer("growth", {"growth_ratio": 1.2}, v2) == "no"
     assert guide_answer("meaning_clear", {}, KNOBS) is None  # no knob
 
 

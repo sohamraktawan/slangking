@@ -5,8 +5,8 @@ Claude, OpenAI and a local model is a single setting (LLM_PROVIDER).
 """
 
 import time
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
@@ -40,6 +40,10 @@ def get_chat_model(settings: Settings | None = None, effort: Effort | None = Non
     kwargs: dict = {}
     if s.llm_provider == "anthropic" and effort is not None:
         kwargs["output_config"] = {"effort": effort}
+    if s.llm_provider == "anthropic" and s.trace_thinking:
+        # Adaptive thinking is Claude's default; "summarized" returns the thinking text
+        # (the default, "omitted", returns it empty). Same cost either way.
+        kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
     return init_chat_model(
         s.model_name, model_provider=s.llm_provider, api_key=key.get_secret_value(), **kwargs
     )
@@ -51,6 +55,7 @@ class StructuredReply:
     input_tokens: int
     output_tokens: int
     latency_ms: int
+    raw: Any = field(default=None, repr=False)  # the model's message (thinking blocks, ...)
 
     @property
     def usage(self) -> dict:
@@ -75,4 +80,5 @@ def ask_structured(
         input_tokens=usage.get("input_tokens", 0),
         output_tokens=usage.get("output_tokens", 0),
         latency_ms=latency_ms,
+        raw=result["raw"],
     )

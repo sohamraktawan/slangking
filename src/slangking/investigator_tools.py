@@ -33,6 +33,7 @@ WEEK = 7
 # Checklist signal -> the tool that returns it (shown in the prompt; checked at startup).
 SIGNAL_SOURCES = {
     "weekly_mentions": "from post_history",
+    "growth_ratio": "from post_history",
     "active_days": "from post_history",
     "question_post_count": "from question_history",
     "new_accounts_this_week": "from account_history",
@@ -70,8 +71,8 @@ def make_tools(
     @tool
     def post_history(term: str, days: int = 28) -> str:
         """How often the term was used per day on X and Bluesky over the last `days` days
-        (all posts, from the platforms' count endpoints), plus the signals weekly_mentions
-        and active_days. Shows frequency and whether use is increasing. Free."""
+        (all posts, from the platforms' count endpoints), plus the signals weekly_mentions,
+        growth_ratio and active_days. Shows frequency and whether use is increasing. Free."""
         dates = window(days)
         with lock:
             counts = {
@@ -88,8 +89,10 @@ def make_tools(
         totals = [r["x"] + r["bluesky"] for r in rows]
         weekly = weekly_sums(totals)
         active = sum(t > 0 for t in totals)
+        growth = growth_ratio(totals)
         with lock:
             probe.signals["weekly_mentions"] = weekly
+            probe.signals["growth_ratio"] = growth
             probe.signals["active_days"] = active
         first = next((r["day"] for r, t in zip(rows, totals, strict=True) if t), None)
         if first == rows[0]["day"]:
@@ -101,6 +104,7 @@ def make_tools(
             f"{sum(totals[-6:-3])}. First day with any use: {first or 'none in this window'}."
         )
         lines.append(f"weekly_mentions (7-day sums, oldest first, last = this week): {weekly}")
+        lines.append(f"growth_ratio (last 7 days vs the 7 days before, +1 smoothing): {growth}")
         lines.append(f"active_days: {active} of {len(rows)}")
         return "\n".join(lines)
 
@@ -235,6 +239,13 @@ def make_tools(
 
     return [post_history, question_history, account_history, get_replies, web_search,
             trends_lookup, reference_lookup]  # fmt: skip
+
+
+def growth_ratio(daily: list[int]) -> float:
+    """(Last 7 days + 1) / (the 7 days before + 1), rounded. Daily counts oldest first.
+    +1 smoothing: a term going from 0 to 30 gets 31.0, not a division by zero."""
+    this_week, last_week = sum(daily[-WEEK:]), sum(daily[-2 * WEEK : -WEEK])
+    return round((this_week + 1) / (last_week + 1), 1)
 
 
 def weekly_sums(daily: list[int]) -> list[int]:
