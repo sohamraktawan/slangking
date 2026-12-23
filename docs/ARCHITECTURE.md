@@ -43,7 +43,7 @@ only **reads** the database.
 | **Not everything is an agent** | Collector, safety word list and publish are plain code; the Scout is a single LLM call; only the Investigator and the Decoder are agents (they choose tools and decide when to stop). |
 | **Code measures, agents decide** | No hard-coded decision rules (no "3 days / 5 accounts" gate, no "top 3 > 60%" rule). Tools return numbers computed by code; the agent weighs them. Budgets are cost caps, not decision rules. |
 | **Checklists with guide values** | The Scout and the Investigator answer a versioned YAML checklist (`config/checklists/`) before deciding. Signals are numbers made by code; knobs (`config/knobs.yaml`) are guide values the agent compares them with. Code never applies a knob: the agent decides and explains in the evidence when it goes against one. Every checklist answer is logged with its version and knob values. |
-| **Never trust the LLM where code can check** | Scout counts are computed by code; Scout terms must appear in a cited post; examples must be posts the Decoder really read; web sources must be URLs a tool really returned; public text is scrubbed of handles and checked against the word list; safety fails closed. |
+| **Never trust the LLM where code can check** | Scout counts are computed by code; Scout terms must appear in a cited post; examples are sentences the Decoder wrote, each based on a post it really read and checked not to copy it; web sources must be URLs a tool really returned; public text is scrubbed of handles and checked against the word list; safety fails closed. |
 | **Model-agnostic** | Only `llm.py` knows about providers. Switching Claude / OpenAI / local is one setting. |
 | **Cost first, Haiku sparingly** | Haiku by default, every LLM call logged with tokens; the agents answer through a tool call (no extra "conclude" call); mock data and mock lookups use **no LLM at all**. |
 | **Safety before anything public** | Unsafe terms never enter `terms`; the website reads only published snapshots that passed the word list; no author handles anywhere public. |
@@ -277,9 +277,14 @@ failed validation and cost an extra forced call per term.
 | `web_search(term)` | explainer pages (free if the Investigator searched the same words; shares the per-term cap) |
 
 The answer is a `Decoding`: meaning, usage, who uses it (a group, never a name),
-other senses, example post ids, confidence, evidence note, web sources. Code then keeps
-only examples it really read and sources a tool really returned, scrubs handles, stores the
-example posts and links them to the term. Nothing read → no meaning (it never guesses).
+other senses, 2-3 example sentences **it wrote itself** (each with the id of the post it
+is based on), confidence, evidence note, web sources. Code keeps an example only if it is
+based on a post the agent really read, uses the term (`scout.contains`) and shares at most
+5 words in a row with that post (`longest_shared_run`): published examples are never real
+posts, so no author can be found by searching them. The source posts are stored and linked
+as internal provenance (`decodings.example_posts`, never published; `purge-raw` deletes
+them). Sources must be URLs a tool really returned; handles are scrubbed. Nothing read →
+no meaning (it never guesses).
 
 ### Lookups (`lookups.py`)
 `LOOKUPS=mock|live`. Mock: `MOCK_WEB_PAGES`, `MOCK_ENTITIES`, `MOCK_ARXIV_COUNTS`, plain
@@ -387,9 +392,8 @@ sentences or kept a `$` (cashtag); the prompt now asks for 1–3 word terms and 
   in `BLOCKED_LABELS` (porn, sexual, nudity, graphic-media, gore, !hide, ...): they never
   reach the database, an LLM or the website.
 - **Public text:** agents' text goes through `public_text()` (no @mentions, no handles of
-  authors they read); publish checks all of it against the word list again. Example posts
-  are scrubbed the same way at publish (`clean_examples`: @mentions and the authors'
-  handles become "someone").
+  authors they read); publish checks all of it against the word list again. No real post
+  is published: examples are sentences the Decoder wrote and code checked (see decode).
 - **Prompt injection:** posts, replies, bios and web snippets are written by strangers.
   They reach every LLM only through `quote_post()` (`prompts.py`): one line (line breaks
   flattened, so a post can't fake a prompt line) inside `<post>` tags (tags in the text
@@ -464,8 +468,8 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 - **Agent loop:** answer via tool (no extra call), forced answer when the agent stops,
   malformed answer, budget used up, no answer leaves the status alone, `too_early` comes
   back on its day.
-- **Decoder:** examples only from posts read, sources only from real results, handles
-  scrubbed, nothing read → no meaning.
+- **Decoder:** written examples kept only if based on a post read, using the term and not
+  copying it; sources only from real results, handles scrubbed, nothing read → no meaning.
 - **Publish, graph end to end, API** (no handles anywhere, read-only).
 
 ---

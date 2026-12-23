@@ -66,7 +66,9 @@ class FakeDecoder(ScriptedAgentLLM):
         else:
             ids = re.findall(r"\[(x:\w+)\]", results)[:1]
             self.script = [[tool_call("Decoding", meaning=f"meaning of {term}", usage="noun",
-                                      who_uses_it="AI people", example_ids=ids,
+                                      who_uses_it="AI people",
+                                      examples=[{"text": f"what a {term} moment",
+                                                 "based_on": i} for i in ids],
                                       confidence=0.7, evidence_note="posts",
                                       safety="safe")]]  # fmt: skip
         return super().invoke(messages)

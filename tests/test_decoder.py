@@ -31,7 +31,10 @@ class PicksFromResults(ScriptedAgentLLM):
         else:
             fields = {"meaning": "a hidden prompt", "usage": "noun", "who_uses_it": "x",
                       "confidence": 0.5, "evidence_note": "posts", "safety": "safe",
-                      "example_ids": [ids[0], ids[1], "x:made_up"]}  # fmt: skip
+                      "examples": [
+                          {"text": f"I am such a {self.term} today", "based_on": ids[0]},
+                          {"text": f"that is a {self.term}, honestly", "based_on": ids[1]},
+                          {"text": f"another {self.term}", "based_on": "x:made_up"}]}  # fmt: skip
             self.script = [[tool_call("Decoding", **{**fields, **self.answer})]]
         return super().invoke(messages)
 
@@ -68,12 +71,16 @@ def test_answer_is_checked_and_saved() -> None:
     )
     result = _decode(env, agent)
     assert agent.calls == 3
-    assert len(result.example_ids) == 2  # "x:made_up" was never read: dropped
+    assert len(result.examples) == 2  # based on "x:made_up", never read: dropped
     assert result.sources == []  # no web page was returned for it: none count
     assert "@" not in result.who_uses_it
     saved = db.latest_decoding(env.conn, "ghost prompt")
     assert saved["other_senses"] == ["a prompt you never send"]
-    assert len(saved["examples"]) >= 1  # the example posts were stored and can be read back
+    assert saved["examples"] == [
+        "I am such a ghost prompt today",
+        "that is a ghost prompt, honestly",
+    ]
+    assert len(saved["example_posts"]) == 2  # the source posts, kept internally
     linked = env.conn.execute("SELECT COUNT(*) FROM term_posts").fetchone()[0]
     assert linked == 2
 
@@ -92,7 +99,7 @@ def test_handles_of_authors_it_read_are_scrubbed() -> None:
 
 def test_nothing_read_means_no_meaning() -> None:
     env = Env()
-    guess = tool_call("Decoding", meaning="guess", usage="u", who_uses_it="", example_ids=[],
+    guess = tool_call("Decoding", meaning="guess", usage="u", who_uses_it="", examples=[],
                       confidence=0.9, evidence_note="", safety="safe")  # fmt: skip
     agent = ScriptedAgentLLM([guess])
     assert _decode(env, agent) is None
@@ -115,3 +122,20 @@ def test_an_unsafe_meaning_blocks_the_term() -> None:
     assert "ghost prompt" in db.blocked_terms(env.conn)  # never proposed again
     row = env.conn.execute("SELECT category, checked_by FROM safety_checks").fetchone()
     assert tuple(row) == ("sexual", "decoder:fake")
+
+
+def test_examples_must_be_written_not_copied() -> None:
+    from slangking.decoder import example_ok, longest_shared_run
+    from slangking.schemas import Example
+
+    seen = {"x:1": {"text": "honestly i am a total context goblin, pasted the whole repo again"}}
+    ok = Example(text="She is a context goblin: every prompt is the whole codebase.",
+                 based_on="x:1")  # fmt: skip
+    copy = Example(text="i am a total context goblin, pasted the whole repo", based_on="x:1")
+    no_term = Example(text="She pastes the whole codebase into every prompt.", based_on="x:1")
+    unread = Example(text="such a context goblin", based_on="x:2")
+    assert example_ok(ok, "context goblin", seen)
+    assert longest_shared_run(copy.text, seen["x:1"]["text"]) == 10
+    assert not example_ok(copy, "context goblin", seen)  # 6+ words in a row: a copy
+    assert not example_ok(no_term, "context goblin", seen)
+    assert not example_ok(unread, "context goblin", seen)

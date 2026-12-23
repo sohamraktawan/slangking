@@ -143,14 +143,16 @@ def seed_decoded(
     handle: str = "ann_h",
     example: str = "i'm a context goblin",
     verdict: str = "rising",
+    post_text: str | None = None,
 ) -> None:
-    """A term with one example post, an investigation and a decoding, ready to publish."""
+    """A term with one source post, an investigation and a decoding (with one written
+    example, based on that post), ready to publish."""
     from slangking import db
 
     post_id = f"p_{term.replace(' ', '_')}"
     conn.execute(
         "INSERT INTO posts VALUES ('x', ?, 'a1', ?, '2020-01-01', ?, 't', ?, 'c', 'q')",
-        (post_id, handle, example, day.isoformat()),
+        (post_id, handle, post_text or example, day.isoformat()),
     )
     db.save_candidate(conn, term, "seen in 3 posts by 3 accounts today. unknown: new", day,
                       [{"platform": "x", "id": post_id}])  # fmt: skip
@@ -168,6 +170,7 @@ def seed_decoded(
     db.set_status(conn, term, verdict, "it grows", day)
     db.save_decoding(
         conn, term=term, day=day, meaning=meaning, usage="noun", who_uses_it="ML engineers",
-        other_senses=[], confidence=0.7, evidence_note="posts", example_posts=[f"x:{post_id}"],
+        other_senses=[], confidence=0.7, evidence_note="posts", examples=[example],
+        example_posts=[f"x:{post_id}"],
         sources=[], posts_read=10, tool_rounds=3, model="fake", created_at="t",
     )  # fmt: skip

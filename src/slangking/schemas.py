@@ -58,6 +58,16 @@ class RisingVerdict(BaseModel):
     )
 
 
+class Example(BaseModel):
+    """An example sentence the Decoder writes itself, so no real post is published."""
+
+    text: str = Field(
+        description="A short sentence you wrote that uses the term the way the posts do. Your"
+        " own words: never copy a post. No names or @handles."
+    )
+    based_on: str = Field(description="Id (like 'bluesky:3lxyz') of the post you based it on.")
+
+
 class Decoding(BaseModel):
     """The Decoder's answer: what the term means."""
 
@@ -70,8 +80,8 @@ class Decoding(BaseModel):
     other_senses: list[str] = Field(
         default=[], description="Other meanings people use it with, if posts disagree."
     )
-    example_ids: list[str] = Field(
-        description="Ids (like 'x:abc123') of the 2-3 posts that best show the meaning."
+    examples: list[Example] = Field(
+        description="2-3 example sentences you wrote, each based on a post you read."
     )
     confidence: float = Field(
         ge=0, le=1, description="0-1: how clear and consistent the evidence is."

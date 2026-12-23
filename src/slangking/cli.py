@@ -262,6 +262,8 @@ def decode(term: str, day: DayOpt = None) -> None:
         typer.echo(f"Who uses it:  {result.who_uses_it}")
         for sense in result.other_senses:
             typer.echo(f"Other sense:  {sense}")
+        for ex in result.examples:
+            typer.echo(f"Example:      {ex.text}   (based on {ex.based_on})")
         typer.echo(f"Confidence:   {result.confidence:.2f}   ({result.evidence_note})")
         for url in result.sources:
             typer.echo(f"Source:       {url}")

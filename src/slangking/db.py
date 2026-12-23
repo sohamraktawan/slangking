@@ -112,7 +112,9 @@ CREATE TABLE IF NOT EXISTS decodings (
     other_senses   TEXT    NOT NULL,  -- JSON list
     confidence     REAL    NOT NULL,  -- 0..1
     evidence_note  TEXT    NOT NULL,
-    example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id"
+    example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id": the posts the examples
+                                      -- are based on (internal, never published)
+    examples       TEXT    NOT NULL DEFAULT '[]',  -- JSON list: sentences the Decoder wrote
     sources        TEXT    NOT NULL,  -- JSON list of web URLs (only ones a tool returned)
     posts_read     INTEGER NOT NULL,
     tool_rounds    INTEGER NOT NULL,
@@ -218,6 +220,10 @@ def connect(path: Path | str) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     """Create any missing tables. Safe to run many times."""
     conn.executescript(SCHEMA)
+    # Columns added after a table first existed (CREATE TABLE IF NOT EXISTS won't add them).
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(decodings)")}
+    if "examples" not in columns:
+        conn.execute("ALTER TABLE decodings ADD COLUMN examples TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
 
 
@@ -531,14 +537,14 @@ def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
 
 def save_decoding(conn: sqlite3.Connection, **row) -> None:
     row = {**row, "day": row["day"].isoformat()}
-    for key in ("other_senses", "example_posts", "sources"):
+    for key in ("other_senses", "examples", "example_posts", "sources"):
         row[key] = json.dumps(row[key])
     conn.execute(
         "INSERT INTO decodings (term, day, meaning, usage, who_uses_it, other_senses,"
-        " confidence, evidence_note, example_posts, sources, posts_read, tool_rounds, model,"
-        " created_at) VALUES (:term, :day, :meaning, :usage, :who_uses_it, :other_senses,"
-        " :confidence, :evidence_note, :example_posts, :sources, :posts_read, :tool_rounds,"
-        " :model, :created_at)",
+        " confidence, evidence_note, examples, example_posts, sources, posts_read, tool_rounds,"
+        " model, created_at) VALUES (:term, :day, :meaning, :usage, :who_uses_it,"
+        " :other_senses, :confidence, :evidence_note, :examples, :example_posts, :sources,"
+        " :posts_read, :tool_rounds, :model, :created_at)",
         row,
     )
     conn.commit()
@@ -551,9 +557,8 @@ def latest_decoding(conn: sqlite3.Connection, term: str) -> dict | None:
     if row is None:
         return None
     item = dict(row)
-    for key in ("other_senses", "example_posts", "sources"):
+    for key in ("other_senses", "examples", "example_posts", "sources"):
         item[key] = json.loads(item[key])
-    item["examples"] = post_texts(conn, item["example_posts"])
     return item
 
 
@@ -729,23 +734,3 @@ def refused_web_searches(conn: sqlite3.Connection, day: date) -> list[dict]:
         (day.isoformat(),),
     ).fetchall()
     return [dict(r) for r in rows]
-
-
-def post_texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
-    """Post texts for "platform:id" keys, skipping missing posts and repeated texts."""
-    return [r["text"] for r in post_rows(conn, keys)]
-
-
-def post_rows(conn: sqlite3.Connection, keys: list[str]) -> list[dict]:
-    """{"text", "author_handle"} for "platform:id" keys, skipping missing posts and repeated
-    texts."""
-    rows: list[dict] = []
-    for key in keys:
-        platform, post_id = key.split(":", 1)
-        row = conn.execute(
-            "SELECT text, author_handle FROM posts WHERE platform = ? AND id = ?",
-            (platform, post_id),
-        ).fetchone()
-        if row and all(r["text"] != row["text"] for r in rows):
-            rows.append(dict(row))
-    return rows

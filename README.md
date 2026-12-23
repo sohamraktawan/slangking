@@ -177,8 +177,10 @@ Real posts are personal data, so the repo and the pipeline keep them to a minimu
   data settings), or run a local model (`LLM_PROVIDER=local`) and nothing leaves your
   machine. Web search sends only the term. LangSmith tracing would send full transcripts
   to LangChain's servers, so the settings refuse it with real data.
-- **Public text names no one:** example posts and agent text are scrubbed of @mentions and
-  handles before publishing.
+- **No real post is published:** examples on the site are sentences the Decoder writes,
+  each based on a post it read and checked by code not to copy it (at most 5 words in a
+  row), so no author can be found by searching them. Agent text is scrubbed of @mentions
+  and handles.
 
 ## Roadmap
 

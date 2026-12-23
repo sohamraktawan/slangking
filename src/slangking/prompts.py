@@ -86,7 +86,9 @@ Be efficient: call independent tools in the same turn and stop when the meaning 
 Check the accounts of 2-3 people who use it before saying who uses it; describe them as a \
 group, never by name or @handle. If posts use it with different meanings, give the most \
 common one as the meaning and list the others in other_senses (and lower your confidence). \
-Only list senses you saw in posts or replies, never guesses.
+Only list senses you saw in posts or replies, never guesses. For examples, write 2-3 \
+short sentences of your own that use the term the way the posts do, each with the id of \
+the post it is based on. Never copy a post: the examples are published, the posts are not.
 
 Also judge safety, because the term goes on a public website: set `safety` to sexual, slur, \
 hate or other_unsafe if the meaning or the posts are sexual, a slur or hateful (including \

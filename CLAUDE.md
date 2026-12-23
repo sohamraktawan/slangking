@@ -33,4 +33,4 @@ Stage 5: the pipeline is collector → Scout → safety → Investigator (is it 
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
 - Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.
 - Agents get a per-term budget (posts, tool rounds, up to 3 paid web searches shared by both agents; requests over the cap are logged for review) and must decide when they have enough evidence.
-- Never trust the LLM where code can check: counts come from code, examples must be posts the agent read, sources must be URLs a tool returned, public text never names an account.
+- Never trust the LLM where code can check: counts come from code, examples are written by the Decoder, each based on a post it read and checked not to copy it, sources must be URLs a tool returned, public text never names an account.
