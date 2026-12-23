@@ -46,7 +46,7 @@ Every source call goes through `BudgetGuard` (`src/slangking/budget.py`), which 
 daily caps and logs each call to the `api_usage` table. Running `collect` twice on one day
 reads nothing extra.
 
-**Mock mode** (`USE_MOCK_SOURCES=true`, the default) generates deterministic fake data in
+**Mock mode** (`X_SOURCE=mock`, `BLUESKY_SOURCE=mock`, the default) generates deterministic fake data in
 `data/slangking.mock.db` with plain code (no LLM): posts, daily counts, replies, account
 bios and web pages. Invented slang rises day by day, one term fizzles, one has two
 meanings, and there are traps (a typo, a product, a model codename, paper jargon, one
@@ -56,6 +56,10 @@ See `src/slangking/sources/mock.py`. Build a month of history:
 ```bash
 for d in $(seq -w 1 30); do uv run slangking collect --date 2026-11-$d; done
 ```
+
+**Real data (Bluesky only):** set `X_SOURCE=off`, `BLUESKY_SOURCE=live` and `LOOKUPS=live` in `.env`.
+Posts go to `data/slangking.db`. No login is needed; if Bluesky answers 403, add an app
+password (`BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD`).
 
 **Run it daily** with cron (`crontab -e`):
 
@@ -154,6 +158,27 @@ Set `LLM_MODEL` to override the model. You can also try one without editing `.en
 ```bash
 uv run slangking ping --model claude-sonnet-5-5   # e.g. try a stronger model once
 ```
+
+## Privacy (GDPR)
+
+Real posts are personal data, so the repo and the pipeline keep them to a minimum.
+
+- **Nothing personal in git.** The database (`data/`, `*.db`), `.env` and real account lists
+  are gitignored. `config/communities.yaml` holds placeholders only; put real handles in
+  `config/communities.local.yaml` and set `COMMUNITIES_PATH` to it. The repo, its tests and
+  its experiments use mock data.
+- **No API keys in git.** Keys live only in `.env` (`.env.*` is ignored too, except
+  `.env.example`). Use a Bluesky app password, never the account password.
+- **Delete raw posts when testing is done:** `uv run slangking purge-raw` shows what would be
+  deleted; add `--yes` to delete posts, handles and agent transcripts (see
+  `src/slangking/privacy.py`). Terms, verdicts, published snapshots and numbers stay.
+- **Where data goes:** post texts are sent to the LLM provider you configure (`LLM_PROVIDER`).
+  Anthropic and OpenAI don't train on API inputs by default (check your organization's
+  data settings), or run a local model (`LLM_PROVIDER=local`) and nothing leaves your
+  machine. Web search sends only the term. LangSmith tracing would send full transcripts
+  to LangChain's servers, so the settings refuse it with real data.
+- **Public text names no one:** example posts and agent text are scrubbed of @mentions and
+  handles before publishing.
 
 ## Roadmap
 

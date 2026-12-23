@@ -24,26 +24,12 @@ from slangking import db
 from slangking.agent_loop import thinking_text
 from slangking.checklists import Checklist, answer_model, fields_of, item_answers, render
 from slangking.llm import ask_structured
-from slangking.prompts import SCOUT_PROMPT
+from slangking.prompts import SCOUT_PROMPT, quote_post
 from slangking.schemas import ScoutTermHead, ScoutVerdict
 from slangking.scout_signals import PhraseStats
+from slangking.sources.base import is_question
 
 TABLE_SIZE = 40  # phrases shown per batch (a prompt-size cap, not a decision rule)
-
-QUESTION_PHRASES = (
-    "what does",
-    "what's a",
-    "what is a",
-    "meaning of",
-    "why is everyone saying",
-    "who started saying",
-)
-
-
-def is_question(text: str) -> bool:
-    """'what does "context goblin" mean?' -> True; 'I'm a context goblin' -> False."""
-    text = text.lower()
-    return any(phrase in text for phrase in QUESTION_PHRASES)
 
 
 @dataclass
@@ -102,10 +88,8 @@ def run_scout(
     for batch_no, start in enumerate(range(0, len(texts), batch_size), 1):
         batch = texts[start : start + batch_size]
         table = stats.table(batch, TABLE_SIZE)
-        prompt = (
-            "PHRASE TABLE:\n" + "\n".join(r.line() for r in table)
-            + "\n\nPosts:\n" + "\n".join(f"[{i}] {text}" for i, text in enumerate(batch, 1))
-        )  # fmt: skip
+        numbered = "\n".join(f"[{i}] {quote_post(text)}" for i, text in enumerate(batch, 1))
+        prompt = "PHRASE TABLE:\n" + "\n".join(r.line() for r in table) + "\n\nPosts:\n" + numbered
         reply = ask_structured(llm, output_model, system, prompt)
         db.log_llm_call(
             conn,

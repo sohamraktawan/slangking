@@ -177,6 +177,18 @@ CREATE TABLE IF NOT EXISTS agent_trace (
 );
 
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
+-- Every web search an agent asked for: paid, cached (free) or refused (over the per-term
+-- cap). Refused rows are for review: did the agents need more searches?
+CREATE TABLE IF NOT EXISTS web_searches (
+    id          INTEGER PRIMARY KEY,
+    term        TEXT    NOT NULL,  -- the term being investigated or decoded
+    day         TEXT    NOT NULL,
+    agent       TEXT    NOT NULL,
+    query       TEXT    NOT NULL,  -- what the agent searched for
+    outcome     TEXT    NOT NULL,  -- paid | cached | refused
+    created_at  TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS lookup_cache (
     id          INTEGER PRIMARY KEY,
     kind        TEXT    NOT NULL,  -- web | entity | arxiv
@@ -690,14 +702,50 @@ def save_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, resu
     conn.commit()
 
 
+def log_web_search(
+    conn: sqlite3.Connection, term: str, day: date, agent: str, query: str, outcome: str
+) -> None:
+    conn.execute(
+        "INSERT INTO web_searches (term, day, agent, query, outcome, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (term, day.isoformat(), agent, query, outcome, datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+
+
+def paid_web_searches(conn: sqlite3.Connection, term: str, day: date) -> int:
+    """Paid web searches for `term` on `day`, by all agents together."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM web_searches WHERE term = ? AND day = ? AND outcome = 'paid'",
+        (term, day.isoformat()),
+    ).fetchone()[0]
+
+
+def refused_web_searches(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """Searches refused on `day` because the term's cap was reached (for review)."""
+    rows = conn.execute(
+        "SELECT term, agent, query FROM web_searches WHERE day = ? AND outcome = 'refused'"
+        " ORDER BY id",
+        (day.isoformat(),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def post_texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
     """Post texts for "platform:id" keys, skipping missing posts and repeated texts."""
-    texts: list[str] = []
+    return [r["text"] for r in post_rows(conn, keys)]
+
+
+def post_rows(conn: sqlite3.Connection, keys: list[str]) -> list[dict]:
+    """{"text", "author_handle"} for "platform:id" keys, skipping missing posts and repeated
+    texts."""
+    rows: list[dict] = []
     for key in keys:
         platform, post_id = key.split(":", 1)
         row = conn.execute(
-            "SELECT text FROM posts WHERE platform = ? AND id = ?", (platform, post_id)
+            "SELECT text, author_handle FROM posts WHERE platform = ? AND id = ?",
+            (platform, post_id),
         ).fetchone()
-        if row and row["text"] not in texts:
-            texts.append(row["text"])
-    return texts
+        if row and all(r["text"] != row["text"] for r in rows):
+            rows.append(dict(row))
+    return rows

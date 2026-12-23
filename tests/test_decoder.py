@@ -30,7 +30,7 @@ class PicksFromResults(ScriptedAgentLLM):
             self.script = [[tool_call("get_account", post_id=ids[0])]]
         else:
             fields = {"meaning": "a hidden prompt", "usage": "noun", "who_uses_it": "x",
-                      "confidence": 0.5, "evidence_note": "posts",
+                      "confidence": 0.5, "evidence_note": "posts", "safety": "safe",
                       "example_ids": [ids[0], ids[1], "x:made_up"]}  # fmt: skip
             self.script = [[tool_call("Decoding", **{**fields, **self.answer})]]
         return super().invoke(messages)
@@ -93,7 +93,7 @@ def test_handles_of_authors_it_read_are_scrubbed() -> None:
 def test_nothing_read_means_no_meaning() -> None:
     env = Env()
     guess = tool_call("Decoding", meaning="guess", usage="u", who_uses_it="", example_ids=[],
-                      confidence=0.9, evidence_note="")  # fmt: skip
+                      confidence=0.9, evidence_note="", safety="safe")  # fmt: skip
     agent = ScriptedAgentLLM([guess])
     assert _decode(env, agent) is None
     assert db.latest_decoding(env.conn, "ghost prompt") is None
@@ -103,3 +103,15 @@ def test_web_sources_count_when_the_tool_returned_them() -> None:
     real = "https://dictionary.example/rizz"
     agent = PicksFromResults("rizz", sources=[real, "https://fake.example"])
     assert _decode(Env(), agent, "rizz").sources == [real]
+
+
+def test_an_unsafe_meaning_blocks_the_term() -> None:
+    env = Env()
+    agent = PicksFromResults(safety="sexual", safety_reason="the meaning is sexual")
+    result = _decode(env, agent)
+    assert result.safety == "sexual"
+    assert db.term_row(env.conn, "ghost prompt") is None  # gone from every public table
+    assert db.latest_decoding(env.conn, "ghost prompt") is None
+    assert "ghost prompt" in db.blocked_terms(env.conn)  # never proposed again
+    row = env.conn.execute("SELECT category, checked_by FROM safety_checks").fetchone()
+    assert tuple(row) == ("sexual", "decoder:fake")

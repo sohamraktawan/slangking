@@ -15,9 +15,10 @@ from langchain_core.tools import BaseTool, tool
 
 from slangking import db
 from slangking.budget import BudgetGuard
+from slangking.investigator_tools import LIMIT_REACHED
 from slangking.lookups import Lookups
-from slangking.scout import is_question
-from slangking.sources.base import Post
+from slangking.prompts import quote_post
+from slangking.sources.base import Post, is_question, post_key
 
 COMMUNITY = "decoder"  # how its reads show up in api_usage and posts
 MAX_PER_CALL = 10  # posts per search, so searches leave budget for replies and accounts
@@ -27,6 +28,7 @@ SCAN_LIMIT = 300  # stored posts scanned per search before filtering by kind
 @dataclass
 class Evidence:
     posts_left: int  # the term's reading budget
+    term: str = ""  # the term being decoded (web searches are capped per term)
     seen: dict[str, dict] = field(default_factory=dict)  # "platform:id" -> post dict
     fetched: dict[str, Post] = field(default_factory=dict)  # posts not yet in our database
     web_urls: set[str] = field(default_factory=set)  # URLs web_search really returned
@@ -79,7 +81,7 @@ def make_tools(
                     term, limit, when, COMMUNITY, questions=kind == "questions"
                 )
                 posts = [post_dict(p, when) for p in found]
-                evidence.fetched.update({f"{p.platform}:{p.id}": p for p in found})
+                evidence.fetched.update({post_key(p.platform, p.id): p for p in found})
             return report_posts(evidence, posts)
 
     @tool
@@ -93,7 +95,7 @@ def make_tools(
             limit = min(MAX_PER_CALL, evidence.posts_left)
             replies = guards[post["platform"]].replies(post["id"], post["text"], limit, day,
                                                        COMMUNITY)  # fmt: skip
-            evidence.fetched.update({f"{p.platform}:{p.id}": p for p in replies})
+            evidence.fetched.update({post_key(p.platform, p.id): p for p in replies})
             return report_posts(evidence, [post_dict(p, day) for p in replies])
 
     @tool
@@ -112,37 +114,54 @@ def make_tools(
             evidence.posts_left -= len(recent)
         age = (day - account.created_at.date()).days
         lines = [
-            f'@{account.handle}: bio "{account.bio}"; {account.followers} followers; '
+            f"@{account.handle}: bio {quote_post(account.bio)}; {account.followers} followers; "
             f"account {age} days old. Recent posts:"
         ]
-        lines += [f"- {p.text}" for p in recent]
+        lines += [f"- {quote_post(p.text)}" for p in recent]
         return "\n".join(lines + [f"budget left: {evidence.posts_left} posts"])
+
+    return [search_posts, get_replies, get_account, web_search_tool(lookups, evidence, day, lock)]
+
+
+def web_search_tool(
+    lookups: Lookups, evidence: Evidence, day: date, lock: threading.Lock
+) -> BaseTool:
+    """The Decoder's web search. Not tied to a platform: both tool sets use it."""
 
     @tool
     def web_search(term: str) -> str:
-        """Web pages that explain the term, with what each says and its date. Usually free
-        (the Investigator's search is cached)."""
-        result = lookups.web(term, day)  # takes the lock itself, around its DB access
+        """Web pages that explain the term, with what each says and its date. Free if the
+        Investigator already searched the same words (cached); else paid, a few per term,
+        shared with the Investigator."""
+        result = lookups.capped_web(evidence.term or term, term, day, "decoder")
+        if result is None:
+            return LIMIT_REACHED
         with lock:
             evidence.web_urls |= {p.url for p in result.pages}
         lines = [f"{len(result.pages)} pages ({result.note}):"]
-        lines += [f"- {p.date} {p.url} | {p.title} | says: {p.says}" for p in result.pages]
+        lines += [
+            f"- {p.date} {p.url} | {quote_post(p.title)} | says: {quote_post(p.says)}"
+            for p in result.pages
+        ]
         return "\n".join(lines)
 
-    return [search_posts, get_replies, get_account, web_search]
+    return web_search
 
 
 def report_posts(evidence: Evidence, posts: list[dict]) -> str:
     """Format tool results for the LLM: compact lines plus the remaining budget."""
     new, repeats = evidence.add(posts)
     lines = [f"{len(new)} new posts" + (f" ({repeats} already seen)" if repeats else "") + ":"]
-    lines += [f"[{key(p)}] @{p['author_handle']} ({p['collected_on']}): {p['text']}" for p in new]
+    lines += [
+        f"[{key(p)}] @{p['author_handle']} ({p['collected_on']}): {quote_post(p['text'])}"
+        for p in new
+    ]
     lines.append(f"budget left: {evidence.posts_left} posts")
     return "\n".join(lines)
 
 
 def key(post: dict) -> str:
-    return f"{post['platform']}:{post['id']}"
+    return post_key(post["platform"], post["id"])
 
 
 def post_dict(p: Post, day: date) -> dict:

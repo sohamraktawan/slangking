@@ -86,7 +86,6 @@ def test_web_and_reference_lookups_need_no_llm() -> None:
     env = Env()  # mock lookups are built without any LLM
     tools, probe = _tools(env)
     assert "3 pages" in tools["web_search"].invoke({"term": "rizz"})
-    assert tools["web_search"].invoke({"term": "rizz"}) == "No web searches left."
     assert "40 arXiv papers" in tools["reference_lookup"].invoke({"term": "sparse grafting"})
     assert "Orca Labs" in tools["reference_lookup"].invoke({"term": "orca-9"})
     assert probe.signals["reference"]["entries"][0]["label"] == "Orca-9"
@@ -262,3 +261,17 @@ def test_term_story_shows_tool_calls_results_and_answer() -> None:
     assert "growth_ratio" in story and "| growth | yes |" in story
     assert "System prompt 1" in story and "CHECKLIST" in story  # printed once, in the appendix
     assert "Never a candidate" in term_story(env.conn, "nope")
+
+
+def test_web_searches_are_capped_per_term_and_refusals_logged() -> None:
+    env = Env()
+    probe = Probe(posts_left=60, term="rizz")
+    tools = {t.name: t for t in make_tools(env.conn, env.x, env.bluesky, env.lookups, DAY,
+                                            probe, 28, env.lock)}  # fmt: skip
+    for query in ("rizz", "rizz", "rizz meaning", "rizz slang"):  # the repeat is cached: free
+        assert "pages" in tools["web_search"].invoke({"term": query})
+    assert "limit for this term reached" in tools["web_search"].invoke({"term": "rizz origin"})
+    assert db.paid_web_searches(env.conn, "rizz", DAY) == 3
+    assert db.refused_web_searches(env.conn, DAY) == [
+        {"term": "rizz", "agent": "investigator", "query": "rizz origin"}
+    ]

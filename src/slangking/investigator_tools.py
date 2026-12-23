@@ -24,9 +24,13 @@ from langchain_core.tools import BaseTool, tool
 from slangking import db
 from slangking.budget import BudgetGuard
 from slangking.lookups import Lookups
-from slangking.sources.base import Post
+from slangking.prompts import quote_post
+from slangking.sources.base import Post, post_key
 
 COMMUNITY = "investigator"  # how its reads show up in api_usage
+LIMIT_REACHED = (
+    "Web search limit for this term reached (logged for review). Decide with the evidence you have."
+)
 NEW_ACCOUNT_DAYS = 30  # "new account" in the stats (a description, not a decision rule)
 WEEK = 7
 
@@ -47,7 +51,7 @@ class Probe:
     """What one investigation has used and found so far."""
 
     posts_left: int  # sampling budget (account_history, question samples, replies)
-    web_searches_left: int = 1
+    term: str = ""  # the term being investigated (web searches are capped per term)
     seen: dict[str, Post] = field(default_factory=dict)  # "platform:id" -> post (for replies)
     signals: dict = field(default_factory=dict)  # tool name -> numbers (public, no handles)
 
@@ -192,24 +196,35 @@ def make_tools(
                 post.id, post.text, min(10, probe.posts_left), day, COMMUNITY
             )
             probe.posts_left -= len(replies)
-        lines = [f"{len(replies)} replies:"] + [f"- {r.text}" for r in replies]
+        lines = [f"{len(replies)} replies:"] + [f"- {quote_post(r.text)}" for r in replies]
         return "\n".join(lines + [f"budget left: {probe.posts_left} posts"])
+
+    return [post_history, question_history, account_history, get_replies] + lookup_tools(
+        lookups, day, probe, lock
+    )
+
+
+def lookup_tools(lookups: Lookups, day: date, probe: Probe, lock: threading.Lock) -> list[BaseTool]:
+    """The Investigator's web, trends and reference tools. Not tied to a platform: the mock
+    and the Bluesky tool sets both use them."""
 
     @tool
     def web_search(term: str) -> str:
         """Web pages (dictionaries, explainers, news) that explain the term, with what each
-        says and its date. Many pages = already mainstream. Paid: at most once."""
-        with lock:
-            if probe.web_searches_left <= 0:
-                return "No web searches left."
-            probe.web_searches_left -= 1
-        result = lookups.web(term, day)  # takes the lock itself, around its DB access
+        says and its date. Many pages = already mainstream. Paid (unless cached): a few per
+        term, shared with the Decoder."""
+        result = lookups.capped_web(probe.term or term, term, day, "investigator")
+        if result is None:
+            return LIMIT_REACHED
         pages = [p.model_dump() for p in result.pages]
         with lock:
             probe.signals["web_pages"] = pages
         dates = sorted(p["date"] for p in pages if p["date"])
         lines = [f"{len(pages)} pages ({result.note}). Earliest: {dates[0] if dates else '-'}"]
-        lines += [f"- {p['date']} {p['url']} | {p['title']} | says: {p['says']}" for p in pages]
+        lines += [
+            f"- {p['date']} {p['url']} | {quote_post(p['title'])} | says: {quote_post(p['says'])}"
+            for p in pages
+        ]
         return "\n".join(lines)
 
     @tool
@@ -237,8 +252,7 @@ def make_tools(
         lines += [f"- {p['title']}" for p in papers["papers"][:3]]
         return "\n".join(lines)
 
-    return [post_history, question_history, account_history, get_replies, web_search,
-            trends_lookup, reference_lookup]  # fmt: skip
+    return [web_search, trends_lookup, reference_lookup]
 
 
 def growth_ratio(daily: list[int]) -> float:
@@ -293,9 +307,9 @@ def account_stats(
 
 def _remember(probe: Probe, posts: list[Post]) -> None:
     for p in posts:
-        probe.seen[f"{p.platform}:{p.id}"] = p
+        probe.seen[post_key(p.platform, p.id)] = p
     probe.posts_left -= len(posts)
 
 
 def _line(p: Post) -> str:
-    return f"[{p.platform}:{p.id}] @{p.author_handle}: {p.text}"
+    return f"[{post_key(p.platform, p.id)}] @{p.author_handle}: {quote_post(p.text)}"

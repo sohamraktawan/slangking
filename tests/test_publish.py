@@ -43,3 +43,12 @@ def test_not_decoded_is_not_published() -> None:
     env = Env()
     db.save_candidate(env.conn, "vibe fork", "seen", DAY, [])
     assert publish_term(env.conn, "vibe fork", DAY, env.blocklist) == "not decoded"
+
+
+def test_example_posts_name_no_one() -> None:
+    env = Env()
+    seed_decoded(env.conn, "context goblin", DAY, handle="ann.bsky.social",
+                 example="@bob.example.com and ann both say context goblin")  # fmt: skip
+    publish_term(env.conn, "context goblin", DAY, env.blocklist)
+    [snap] = db.published_on(env.conn, DAY)
+    assert snap["examples"] == ["someone and someone both say context goblin"]

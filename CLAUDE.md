@@ -13,7 +13,7 @@ How the code is built: `docs/ARCHITECTURE.md`. Keep it up to date when a stage c
 - Never commit secrets. API keys live only in `.env` (gitignored); keep `.env.example` up to date.
 
 ## Current stage
-Stage 5: the pipeline is collector → Scout → safety → Investigator (is it rising? rising / too_early / not_rising) → Decoder (what does it mean?) → publish → website, done on mock data. The Scout and Investigator answer YAML checklists (now `scout_v1` + `investigator_v2`); every agent step is traced in `agent_trace` (see docs/experiments/2026-12-checklists-v2). Next (only when asked): Lifecycle Manager (owns the watchlist of published words, re-checks them on X and Bluesky, adds to each published list), Website Manager, Improver. Still open: real X and Bluesky clients and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts; evals and confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged. (Update this line as stages are completed.)
+Stage 5: the pipeline is collector → Scout → safety → Investigator (is it rising? rising / too_early / not_rising) → Decoder (what does it mean?) → publish → website, done on mock data. The Scout and Investigator answer YAML checklists (now `scout_v1` + `investigator_v2`); every agent step is traced in `agent_trace` (see docs/experiments/2026-12-checklists-v2). Next (only when asked): Lifecycle Manager (owns the watchlist of published words, re-checks them on X and Bluesky, adds to each published list), Website Manager, Improver. Real Bluesky is live (`BLUESKY_SOURCE=live`, X off): the collector reads curated accounts only, and the agents use their own Bluesky tools (`bluesky_tools.py`) that search all of Bluesky. Still open: real X client and daily scheduling (Stage 1); tune SCOUT_BATCH_SIZE on real posts; evals and confidence calibration (Stage 6); name variants by inflection ('sloptimize' / 'sloptimized') are not merged. (Update this line as stages are completed.)
 
 ## Tech stack
 - Python 3.11+
@@ -32,5 +32,5 @@ Stage 5: the pipeline is collector → Scout → safety → Investigator (is it 
 - Use Haiku sparingly. Mock data and mock lookups are plain code: never an LLM.
 - Every X API call costs money. All X calls go through one client that enforces a daily budget cap and logs usage.
 - Safety filter runs before any term or example post reaches the database's public tables or the website: no sexual content, slurs or hate terms. It is a word list plus one LLM check per day (Haiku now, a fine-tuned small model later); every verdict is saved in `safety_checks`.
-- Agents get a per-term budget (posts, tool rounds, one web search) and must decide when they have enough evidence.
+- Agents get a per-term budget (posts, tool rounds, up to 3 paid web searches shared by both agents; requests over the cap are logged for review) and must decide when they have enough evidence.
 - Never trust the LLM where code can check: counts come from code, examples must be posts the agent read, sources must be URLs a tool returned, public text never names an account.

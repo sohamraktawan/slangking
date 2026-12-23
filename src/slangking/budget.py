@@ -7,7 +7,7 @@ Every call to a source goes through BudgetGuard. It
 """
 
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from slangking import db
 from slangking.sources.base import Account, Post, Source
@@ -56,6 +56,29 @@ class BudgetGuard:
         endpoint = "count_questions" if questions else "count_term"
         self._log(day, community, endpoint, f"{term} {since}..{until}", 0)
         return counts
+
+    def term_scan(
+        self, term: str, since: date, until: date, day: date, community: str
+    ) -> dict[str, list[Post]]:
+        """Bluesky only: the day scans behind its counts, {"YYYY-MM-DD": posts with `term`}.
+        Treated like counts: free, capped by the source itself (count_cap per day), so it
+        doesn't use the daily post cap. Logged as one call; the query notes how many posts."""
+        scans = {}
+        d = since
+        while d <= until:
+            scans[d.isoformat()] = self.source.term_day_posts(term, d)
+            d += timedelta(days=1)
+        scanned = sum(len(p) for p in scans.values())
+        self._log(day, community, "term_scan", f"{term} {since}..{until} ({scanned} scanned)", 0)
+        return scans
+
+    def recent_posts(self, handle: str, limit: int, day: date, community: str) -> list[Post]:
+        """Bluesky only: an account's latest posts, any day. Counts against the daily cap."""
+
+        def fetch(n: int) -> list[Post]:
+            return self.source.recent_posts(handle, n)
+
+        return self._fetch("recent_posts", handle, limit, day, community, fetch)
 
     def user_profile(self, handle: str, day: date, community: str) -> Account:
         """One author's profile (bio, followers, account age). Logged; reads no posts."""

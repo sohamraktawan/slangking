@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -10,3 +12,9 @@ build/
 *.egg-info/
 .DS_Store
 data/
+
+# Personal data never goes in git: real account lists and any database file.
+config/*.local.yaml
+*.db
+*.db-journal
+*.db-wal

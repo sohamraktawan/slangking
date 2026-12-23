@@ -11,7 +11,7 @@ AI = Community(
     name="ai",
     x_accounts=["mock_ai_founder"],
     x_queries=["LLM"],
-    bluesky_queries=["LLM"],
+    bluesky_accounts=["mock_bsky_user"],
     daily_post_budget=90,
 )
 CONFUSION = Community(name="confusion", x_queries=['"what does" "mean"'], daily_post_budget=50)

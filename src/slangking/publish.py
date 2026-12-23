@@ -7,7 +7,8 @@ Investigator's verdict and the numbers behind it, and the web pages found.
 Safety rule: nothing public may contain a word from the word list. If the meaning (or any
 other public text) does, the term is blocked like the safety filter would: logged in
 `safety_checks` and removed from every public table. Dirty example posts and web pages are
-just left out.
+just left out. Nothing public names an account either: example posts are scrubbed of
+@mentions and their authors' handles.
 
 Later the Lifecycle Manager will add its own updates to these daily lists.
 """
@@ -17,6 +18,7 @@ import sqlite3
 from datetime import UTC, date, datetime
 
 from slangking import db
+from slangking.safety import HIDDEN, public_text
 
 
 def publish_term(conn: sqlite3.Connection, term: str, day: date, blocklist: re.Pattern) -> str:
@@ -50,7 +52,7 @@ def publish_term(conn: sqlite3.Connection, term: str, day: date, blocklist: re.P
         "other_senses": dec["other_senses"],
         "confidence": dec["confidence"],
         "evidence_note": dec["evidence_note"],
-        "examples": [t for t in dec["examples"] if not blocklist.search(t)],
+        "examples": clean_examples(conn, dec["example_posts"], blocklist),
         "sources": dec["sources"],
         "investigation": {k: inv[k] for k in ("day", "verdict", "kind", "reason", "confidence")},
         "signals": signals,
@@ -58,3 +60,13 @@ def publish_term(conn: sqlite3.Connection, term: str, day: date, blocklist: re.P
     db.save_publication(conn, day, term, snapshot)
     db.set_status(conn, term, "published", dec["meaning"], day)
     return "published"
+
+
+def clean_examples(conn: sqlite3.Connection, keys: list[str], blocklist: re.Pattern) -> list[str]:
+    """Example post texts fit for the website: @mentions and the authors' handles replaced by
+    "someone"; posts with a word-list hit are left out."""
+    rows = db.post_rows(conn, keys)
+    handles = {r["author_handle"] for r in rows}
+    handles |= {h.removesuffix(".bsky.social") for h in handles}
+    texts = [public_text(r["text"], handles, blocklist) for r in rows]
+    return [t for t in texts if t != HIDDEN]

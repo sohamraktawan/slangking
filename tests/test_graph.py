@@ -26,7 +26,7 @@ def fake_scout(prompt: str):
 
 
 def fake_safety(prompt: str) -> SafetyOutput:
-    terms = re.findall(r"^- (.+?)  \(examples", prompt, re.M)
+    terms = re.findall(r'^- term: "(.+?)"$', prompt, re.M)
     return SafetyOutput(
         verdicts=[
             SafetyVerdict(term=t, unsafe=(t == "gptcoin"), category="other", reason="test")
@@ -67,7 +67,8 @@ class FakeDecoder(ScriptedAgentLLM):
             ids = re.findall(r"\[(x:\w+)\]", results)[:1]
             self.script = [[tool_call("Decoding", meaning=f"meaning of {term}", usage="noun",
                                       who_uses_it="AI people", example_ids=ids,
-                                      confidence=0.7, evidence_note="posts")]]  # fmt: skip
+                                      confidence=0.7, evidence_note="posts",
+                                      safety="safe")]]  # fmt: skip
         return super().invoke(messages)
 
 

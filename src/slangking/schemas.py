@@ -78,6 +78,12 @@ class Decoding(BaseModel):
     )
     evidence_note: str = Field(description="One sentence: what evidence this is based on.")
     sources: list[str] = Field(default=[], description="URLs of web pages you relied on.")
+    # Required (no default): a missing safety answer is not a "safe" answer.
+    safety: Literal["safe", "sexual", "slur", "hate", "other_unsafe"] = Field(
+        description="Is the meaning (or how posts use it) sexual, a slur or hateful, including"
+        " coded or dog-whistle use? When unsure, not safe."
+    )
+    safety_reason: str = Field(default="", description="If not safe: why, in one sentence.")
 
 
 class WebPage(BaseModel):

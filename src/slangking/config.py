@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Provider = Literal["anthropic", "openai", "local"]
@@ -34,7 +34,13 @@ class Settings(BaseSettings):
     trace_thinking: bool = True
 
     # --- Sources ---
-    use_mock_sources: bool = True  # fake X/Bluesky posts until real keys are set up
+    # Where posts come from. mock = fake deterministic posts (both platforms or neither);
+    # off = no data from that platform; live = the real API.
+    x_source: Literal["mock", "off"] = "mock"  # live X client: not built yet
+    bluesky_source: Literal["mock", "live"] = "mock"
+    bluesky_handle: str | None = None  # only needed if Bluesky refuses calls without a login
+    bluesky_app_password: SecretStr | None = None  # an app password, never the real one
+    bluesky_count_pages_per_day: int = Field(default=1, ge=1)  # 100 posts a page; caps counts
     communities_path: Path = Path("config/communities.yaml")
     x_daily_post_cap: int = Field(default=1000, ge=0)  # hard cap across all communities
     x_cost_per_post: float = Field(default=0.0, ge=0)  # set from your X plan's pricing
@@ -71,10 +77,41 @@ class Settings(BaseSettings):
     lookups: Literal["mock", "live"] = "mock"  # live web search is paid (~$0.01 each)
     lookup_cache_days: int = Field(default=7, ge=-1)  # -1 = no cache
     web_max_searches: int = Field(default=1, ge=1)  # web searches per lookup
+    # Paid web searches per term and day, both agents together (cached ones are free).
+    # Requests over the cap are refused and logged in web_searches for review.
+    web_searches_per_term: int = Field(default=3, ge=0)
     web_domains_path: Path = Path("config/web_domains.txt")
+
+    # LangChain reads this env var itself; mirrored here only so live runs can refuse it:
+    # traces hold real posts and handles, and would go to LangSmith's servers.
+    langsmith_tracing: bool = False
 
     # --- Storage ---
     db_path: Path = Path("data/slangking.db")
+
+    @model_validator(mode="after")
+    def _no_mixing(self) -> "Settings":
+        """Fake and real posts must never share a database: mock means mock everywhere."""
+        if (self.x_source == "mock") != (self.bluesky_source == "mock"):
+            raise ValueError(
+                f"X_SOURCE={self.x_source} with BLUESKY_SOURCE={self.bluesky_source} mixes "
+                "mock and real data. Use both mock, or X_SOURCE=off with BLUESKY_SOURCE=live."
+            )
+        if self.bluesky_source == "live" and self.langsmith_tracing:
+            raise ValueError(
+                "LANGSMITH_TRACING with real data would send posts and handles to LangSmith. "
+                "Turn it off for live runs (or use mock sources)."
+            )
+        if self.bluesky_source == "live" and self.lookups == "mock":
+            raise ValueError(
+                "BLUESKY_SOURCE=live needs LOOKUPS=live: mock web pages must not be saved "
+                "for real words."
+            )
+        return self
+
+    @property
+    def use_mock_sources(self) -> bool:
+        return self.bluesky_source == "mock"
 
     @property
     def model_name(self) -> str:

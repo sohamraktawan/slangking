@@ -130,13 +130,18 @@ def decode_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     for term in db.terms_with_status(ctx.conn, "rising")[: ctx.settings.max_decodes_per_day]:
         d = decode(ctx.conn, term, day, ctx.decoder, ctx.x, ctx.bluesky, ctx.lookups, ctx.lock,
                    ctx.settings)  # fmt: skip
-        out[term] = f"confidence {d.confidence:.2f}" if d else "no meaning"
+        if d is None:
+            out[term] = "no meaning"
+        elif d.safety != "safe":
+            out[term] = f"blocked: {d.safety}"  # already removed from public tables
+        else:
+            out[term] = f"confidence {d.confidence:.2f}"
     return {"decoded": out}
 
 
 def publish_node(state: DailyState, runtime: Runtime[Context]) -> dict:
     ctx = runtime.context
-    decoded = [t for t, r in state["decoded"].items() if r != "no meaning"]
+    decoded = [t for t, r in state["decoded"].items() if r.startswith("confidence")]
     return {
         "published": {t: publish_term(ctx.conn, t, state["day"], ctx.blocklist) for t in decoded}
     }

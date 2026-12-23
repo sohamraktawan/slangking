@@ -12,7 +12,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 
-from slangking import db
+from slangking import bluesky_tools, db
 from slangking.agent_loop import Models, build_agent_loop, run_loop, save_trace, tool_call_log
 from slangking.budget import BudgetGuard
 from slangking.config import Settings
@@ -38,11 +38,15 @@ def decode(
     on_step: Callable[[str, dict], None] | None = None,
 ) -> Decoding | None:
     """Decode one term and save the result. None = no meaning found (try again later)."""
-    evidence = Evidence(posts_left=settings.decoder_posts_per_term)
+    evidence = Evidence(posts_left=settings.decoder_posts_per_term, term=term)
+    if settings.bluesky_source == "live":  # real Bluesky: its own tools
+        tools = bluesky_tools.decoder_tools(conn, bluesky, lookups, evidence, day, lock)
+    else:
+        tools = make_tools(conn, x, bluesky, lookups, evidence, day, lock)
     graph = build_agent_loop(
         conn,
         models,
-        make_tools(conn, x, bluesky, lookups, evidence, day, lock),
+        tools,
         Decoding,
         lambda: evidence.posts_left > 0,
         settings.decoder_max_rounds,
@@ -57,9 +61,21 @@ def decode(
     if answer is None or not evidence.seen or not answer.meaning.strip():
         return None  # nothing read, or no meaning: don't let the LLM guess
 
+    # Safety, now that the meaning is known (the safety filter only saw the term and 2 posts):
+    # an unsafe term is logged in safety_checks and removed from every public table.
+    if answer.safety != "safe":
+        category = "other" if answer.safety == "other_unsafe" else answer.safety
+        db.log_safety_check(conn, term, True, category,
+                            answer.safety_reason or "the Decoder judged the meaning unsafe",
+                            f"decoder:{models.name}", datetime.now(UTC).isoformat())  # fmt: skip
+        db.remove_term(conn, term)
+        return answer
+
     # Code checks: examples only from posts it read, sources only from real search results,
     # and no handles in anything that will be public.
     examples = [k for k in answer.example_ids if k in evidence.seen]
+    # Saved by full id ("bluesky:at://..."): agents see short keys, the database needs the id.
+    example_ids = [f"{evidence.seen[k]['platform']}:{evidence.seen[k]['id']}" for k in examples]
     scrub = lambda text: _no_handles(text, evidence.handles)  # noqa: E731 (word list: publish)
     answer = answer.model_copy(
         update={
@@ -86,7 +102,7 @@ def decode(
         other_senses=answer.other_senses,
         confidence=answer.confidence,
         evidence_note=answer.evidence_note,
-        example_posts=examples,
+        example_posts=example_ids,
         sources=answer.sources,
         posts_read=len(evidence.seen),
         tool_rounds=final["rounds"],

@@ -21,11 +21,15 @@ from slangking.investigator import investigate as run_investigator
 from slangking.investigator_tools import SIGNAL_SOURCES as INVESTIGATOR_SIGNALS
 from slangking.llm import get_chat_model
 from slangking.lookups import Lookups, load_domains, make_lookups
+from slangking.privacy import purge_raw as purge_raw_data
+from slangking.privacy import raw_data_counts
 from slangking.safety import load_blocklist
 from slangking.schemas import RisingVerdict, ScoutTermHead, ScoutVerdict
 from slangking.scout import run_scout, same_term
 from slangking.scout_signals import SIGNAL_SOURCES as SCOUT_SIGNALS
+from slangking.sources.bluesky import BlueskySource
 from slangking.sources.mock import FIXED_TERMS, PLANTED_BY_TERM, PLANTED_TERMS, MockSource
+from slangking.sources.off import OffSource
 
 app = typer.Typer(help="SlangKing: flags rising slang before it goes mainstream.")
 
@@ -96,13 +100,34 @@ def collect(day: DayOpt = None) -> None:
 
 
 @app.command()
+def purge_raw(
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Really delete (else: only show counts).")
+    ] = False,
+) -> None:
+    """Delete the raw personal data (posts, handles, agent transcripts) once testing is done.
+    Keeps terms, verdicts, published snapshots and numbers. See privacy.py."""
+    settings = get_settings()
+    conn = db.connect(settings.database)
+    counts = raw_data_counts(conn)
+    typer.echo(f"Raw personal data in {settings.database}:")
+    for table, n in counts.items():
+        typer.echo(f"  {table:<22} {n}")
+    if yes:
+        purge_raw_data(conn)
+        typer.echo("Deleted, and the file was rewritten (VACUUM).")
+    else:
+        typer.echo("Nothing deleted. Run again with --yes to delete.")
+    conn.close()
+
+
+@app.command()
 def usage(day: DayOpt = None) -> None:
     """Posts read and estimated cost per platform and community."""
     settings = get_settings()
     d = _day(day)
     conn = db.connect(settings.database)
     rows = db.usage_summary(conn, d)
-    conn.close()
 
     typer.echo(f"Usage on {d}:")
     for r in rows:
@@ -112,6 +137,12 @@ def usage(day: DayOpt = None) -> None:
         )
     if not rows:
         typer.echo("  nothing read")
+    refused = db.refused_web_searches(conn, d)
+    conn.close()
+    if refused:
+        typer.echo(f"Web searches refused (over the per-term cap), for review: {len(refused)}")
+        for r in refused:
+            typer.echo(f"  {r['term']:<22} {r['agent']:<12} {r['query']}")
 
 
 @app.command()
@@ -223,6 +254,8 @@ def decode(term: str, day: DayOpt = None) -> None:
     typer.echo("")
     if result is None:
         typer.echo("No meaning found.")
+    elif result.safety != "safe":
+        typer.echo(f"Blocked as unsafe ({result.safety}): {result.safety_reason}")
     else:
         typer.echo(f"Meaning:      {result.meaning}")
         typer.echo(f"Usage:        {result.usage}")
@@ -339,7 +372,7 @@ def scout_eval(
     """Mock mode only: how many planted terms does the Scout find? (Real LLM calls.)"""
     settings = get_settings()
     if not settings.use_mock_sources:
-        raise typer.BadParameter("scout-eval needs USE_MOCK_SOURCES=true (it uses the answer key).")
+        raise typer.BadParameter("scout-eval needs mock sources (it uses the answer key).")
     d = _day(day)
     conn = db.connect(settings.database)
     x, bluesky = _sources(settings, conn)
@@ -453,6 +486,7 @@ def _lookups(settings: Settings, conn, lock: threading.Lock) -> Lookups:
         settings.web_max_searches,
         settings.lookup_cache_days,
         lock,
+        settings.web_searches_per_term,
     )
 
 
@@ -502,12 +536,18 @@ def _print_llm_usage(conn, after_id: int) -> None:
 
 def _sources(settings: Settings, conn) -> tuple[BudgetGuard, BudgetGuard]:
     """X and Bluesky sources, each wrapped in its budget guard."""
-    if not settings.use_mock_sources:
-        raise typer.BadParameter(
-            "Real X/Bluesky clients aren't built yet. Set USE_MOCK_SOURCES=true."
+    if settings.use_mock_sources:
+        x_src, bluesky_src = MockSource("x"), MockSource("bluesky")
+    else:
+        password = settings.bluesky_app_password
+        x_src = OffSource("x")
+        bluesky_src = BlueskySource(
+            settings.bluesky_handle,
+            password.get_secret_value() if password else None,
+            settings.bluesky_count_pages_per_day,
         )
-    x = BudgetGuard(MockSource("x"), conn, settings.x_daily_post_cap, settings.x_cost_per_post)
-    bluesky = BudgetGuard(MockSource("bluesky"), conn, settings.bluesky_daily_post_cap, 0.0)
+    x = BudgetGuard(x_src, conn, settings.x_daily_post_cap, settings.x_cost_per_post)
+    bluesky = BudgetGuard(bluesky_src, conn, settings.bluesky_daily_post_cap, 0.0)
     return x, bluesky
 
 

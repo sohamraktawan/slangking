@@ -52,6 +52,15 @@ class Models:
     name: str
 
 
+def tool_error(e: Exception) -> str:
+    """A tool that fails (a network error, a refused call) answers the agent with this text
+    instead of crashing the run. The agent must not read it as "zero"."""
+    return (
+        f"Tool failed: {type(e).__name__}: {e}. This data is missing, not zero: "
+        "don't count it as evidence either way."
+    )
+
+
 def build_agent_loop(
     conn,
     models: Models,
@@ -97,7 +106,7 @@ def build_agent_loop(
 
     g = StateGraph(LoopState)
     g.add_node("agent", agent)
-    g.add_node("tools", ToolNode(tools))
+    g.add_node("tools", ToolNode(tools, handle_tool_errors=tool_error))
     g.add_node("finish", finish)
     g.add_node("force", force)
     g.add_edge(START, "agent")
