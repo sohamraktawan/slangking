@@ -57,7 +57,7 @@ agents decide. Budgets are cost caps, not decision rules.
 6. **Publish (plain code).** Puts decoded terms on the day's published list with everything collected about them (meaning, examples, why the Scout picked it, the Investigator's verdict and the numbers behind it, web pages). The website shows these lists.
 
 ## Later agents (planned, not built yet)
-- **Lifecycle Manager.** Owns the watchlist. Every word published for the first time joins it. It keeps checking watchlist words on X and Bluesky periodically, adds what it knows about them to every new published list, and can discard words or add new context when the Investigator brings new words.
+- **Lifecycle Manager (built).** Owns the watchlist. Every word the Investigator marks rising joins it. A daemon re-checks the due words once a day (counts are daily) with the Investigator's tools plus the word's history with us; the agent decides, and picks when to look again. A word leaves the list when it took off (went mainstream: a success, with lead time), died (spread, then faded) or was a false alarm (never really rose). Everything that happens to the list is feedback for the Improver; when a word leaves, the feedback holds its whole lifecycle. (Adding lifecycle context to the published lists is left to the Website Manager.)
 - **Website Manager.** Reads the context from the Investigator and the Lifecycle Manager and decides how the website is updated.
 - **Improver.** Takes the Lifecycle Manager's findings (which published words really took off) and gives each agent in the pipeline tips: which signals to weigh more.
 

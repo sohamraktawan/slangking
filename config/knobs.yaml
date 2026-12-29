@@ -2,7 +2,7 @@
 # They are guidance, not rules: the agent makes the decision and must explain in its
 # evidence when it goes against one. Change a value here; no prompt or code changes needed.
 # Bump `version` when you change a value, so logged checklist runs stay comparable.
-version: knobs_v2  # v2: growth_weeks -> min_growth_ratio (investigator_v2)
+version: knobs_v2  # v2: growth_weeks -> min_growth_ratio (investigator_v2); + lifecycle section (no values changed)
 
 scout:
   novelty_min: 5        # this week's share of our posts vs the 4 weeks before
@@ -15,3 +15,11 @@ investigator:
   max_top_share: 0.5    # top account's share of mentions; above = concentrated
   min_active_days: 5    # days with at least one mention
   mainstream_trends: 20 # Google Trends score at or above = most people know it
+
+lifecycle:
+  min_growth_ratio: 1.2      # this week's mentions vs last week's; at or above = still growing
+  fading_share_of_peak: 0.3  # this week vs the best week since it was flagged; below = fading
+  min_new_accounts: 2        # accounts new to the term this week
+  max_top_share: 0.5         # top account's share of mentions; above = concentrated
+  min_active_days: 7         # days with at least one mention, of the last two weeks
+  mainstream_trends: 20      # Google Trends score at or above = most people know it

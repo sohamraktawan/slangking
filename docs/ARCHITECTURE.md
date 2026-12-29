@@ -4,8 +4,9 @@ How SlangKing is built today: collector → Scout → safety → **Investigator*
 → **Decoder** (what does it mean?) → publish → website. For *what* it should do and *why*,
 see [`DESIGN.md`](DESIGN.md). This document explains *how* the code does it.
 
-**Status:** runs end to end on **mock data**, and on **real Bluesky** (X off). A real X client, the Lifecycle
-Manager, the Website Manager, the Improver and evals are not built yet; see
+**Status:** runs end to end on **mock data**, and on **real Bluesky** (X off). The Lifecycle
+Manager follows every rising term (a daily daemon). A real X client, the Website Manager,
+the Improver and evals are not built yet; see
 [What's not built yet](#whats-not-built-yet).
 
 ---
@@ -81,6 +82,8 @@ src/slangking/
 ├── decoder_tools.py       the Decoder's tools (posts, replies, accounts, web)
 ├── decoder.py             the Decoder agent: what does it mean?
 ├── publish.py             publish (plain code): word-list check + daily snapshot
+├── lifecycle.py           Lifecycle Manager: watchlist, daily checks, daemon, feedback
+├── lifecycle_tools.py     its own tool: watch_history
 ├── lookups.py             web search, Wikipedia/Wikidata, arXiv (mock + live), cached
 ├── graph.py               the daily LangGraph graph that connects everything
 ├── checklist_report.py    experiment report: checklist answers vs a baseline run (mock)
@@ -286,6 +289,35 @@ as internal provenance (`decodings.example_posts`, never published; `purge-raw` 
 them). Sources must be URLs a tool really returned; handles are scrubbed. Nothing read →
 no meaning (it never guesses).
 
+### Lifecycle Manager (`lifecycle.py`, `lifecycle_tools.py`): what happened to it?
+Owns the **watchlist** (`watchlist` table). A term joins when the Investigator marks it
+rising (`lifecycle.join`, called from `investigate`; a pass also catches up rising or
+published terms from before the watchlist). The first check is the next day.
+
+- **A daemon, once a day:** `slangking lifecycle daemon` wakes every hour and runs one pass
+  a day from `LIFECYCLE_HOUR` (`lifecycle.daemon`). Counts are per day, so checking more
+  often would cost LLM calls for the same numbers. A pass (`run_due`) checks the terms
+  whose `next_check_on` has come, longest waiting first, at most
+  `MAX_LIFECYCLE_CHECKS_PER_DAY` (a cost cap: the rest stay due).
+- **Each check is an agent run** (the shared loop) with the Investigator's tools (the
+  Bluesky set when live) plus `watch_history`: our records of the term (when and why it
+  was flagged, every earlier check) and the signals `weeks_watched`,
+  `peak_weekly_mentions` and `share_of_peak` (the last 7 days ÷ the best 7 days in a row since
+  it was flagged, from free daily counts plus earlier checks; counted by the tool itself, so
+  it doesn't depend on call order). It answers
+  `config/checklists/lifecycle_v1.yaml` (knobs in `[lifecycle]`), then `LifecycleVerdict`:
+  `still_rising` / `peaking` (keep watching; it picks `next_check_in_days`, 1-14), or
+  `took_off` (mainstream: a success), `dead` (it spread, then faded) or `false_alarm` (it
+  never really rose), which take the term off the list.
+- **Feedback for the Improver** (`lifecycle_feedback`): `joined` (with the investigation),
+  `changed` (the verdict differs from the last one: from, to, reason, numbers) and `left`
+  with the **whole lifecycle** (`lifecycle_report`): Scout reason, every investigation and
+  its numbers, the decoding, publication days, every check, how long it was watched and,
+  for `took_off`, the **lead time** (first rising flag → mainstream, DESIGN.md's headline
+  metric). Numbers and scrubbed texts only: no handles, no post text.
+- Its texts go through `public_text` like the Investigator's; every check is also logged
+  in `lifecycle_checks`, `checklist_runs`, `agent_tool_calls` and `agent_trace`.
+
 ### Lookups (`lookups.py`)
 `LOOKUPS=mock|live`. Mock: `MOCK_WEB_PAGES`, `MOCK_ENTITIES`, `MOCK_ARXIV_COUNTS`, plain
 code. Live: one Claude call with Anthropic's basic web search tool (`web_search_20250305`)
@@ -334,9 +366,14 @@ http(s) URLs, bar charts for posts and questions per day.
 | `publications` | publish | the daily published lists: one public snapshot per term | **yes** |
 | `lookup_cache` | lookups | cached web / entity / arXiv results | no |
 | `checklist_runs` | Scout, investigator | every checklist answer: checklist + knobs version, knob values, signals, the full answer, verdict, confidence | no |
-| `agent_trace` | Scout, investigator, decoder | every step of every run, in order: system prompt, prompt, thinking summary, text, tool calls, full tool results, answer (or forced answer) | no |
+| `watchlist` | lifecycle | every rising term: watching / left, next check, outcome | no |
+| `lifecycle_checks` | lifecycle | one row per check: verdict, reason, confidence, signals | no |
+| `lifecycle_feedback` | lifecycle | the Improver's inbox: joined / changed / left (full lifecycle) | no |
+| `agent_trace` | Scout, investigator, decoder, lifecycle | every step of every run, in order: system prompt, prompt, thinking summary, text, tool calls, full tool results, answer (or forced answer) | no |
 
-Plain SQL, `CREATE TABLE IF NOT EXISTS`, no migrations yet (local DBs are rebuildable).
+Plain SQL, `CREATE TABLE IF NOT EXISTS`; columns added later get a small check in
+`init_db` (`decodings.examples`). Connections wait up to 30 s for a lock, so the lifecycle
+daemon and a daily run can share the file.
 Mock runs use `data/slangking.mock.db`. Posts the agents fetch are tagged with their
 community (`investigator` / `decoder`) and never feed the Scout.
 
@@ -505,6 +542,11 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 | `slangking scout-eval [--date] [--batch-size]` | mock only: planted terms found by the Scout |
 | `slangking checklist-report --baseline <db> --out <folder> [--compare <db>]` | mock only: report on the checklist answers vs a baseline run (and publish days vs an earlier checklist run), plus JSONL exports of `checklist_runs` and `agent_trace` |
 | `slangking trace --term <term> [--out file.md]` | one term's full story: what each agent saw, thought and did |
+| `slangking lifecycle run [--date]` | one Lifecycle Manager pass: checks the due watched terms, step-by-step trace |
+| `slangking lifecycle daemon` | the Lifecycle Manager forever: one pass a day from `LIFECYCLE_HOUR` |
+| `slangking watchlist` | every watched term: since when, last verdict, next check or outcome |
+| `slangking feedback [--term] [--full]` | the Improver's inbox (`--full`: each report as JSON) |
+| `slangking purge-raw [--yes]` | delete raw personal data after testing (`privacy.py`) |
 | `slangking serve [--port]` | web page + JSON API (docs at `/docs`) |
 | `slangking ping` / `init-db` | check the LLM / create the database |
 
@@ -534,10 +576,9 @@ Plain code, deterministic: the same (platform, day, query) always gives the same
 
 | Part | Missing |
 |---|---|
-| Sources | real X and Bluesky clients (implement `Source`), daily scheduling (cron) |
-| Lifecycle Manager | owns the watchlist of published words, checks them on X and Bluesky periodically, adds what it learns to each new published list, discards words that die |
-| Website Manager | decides what the website shows, from the Investigator's and the Lifecycle Manager's context |
-| Improver | reads the Lifecycle Manager's findings and gives each agent tips (what to weigh more) |
+| Sources | real X client (implement `Source`), daily scheduling of the pipeline (cron) |
+| Website Manager | decides what the website shows, from the Investigator's and the Lifecycle Manager's context (lifecycle status is not on the site yet) |
+| Improver | reads `lifecycle_feedback` (the Lifecycle Manager's reports) and gives each agent tips (what to weigh more) |
 | Evals | model comparison, cost per published term, lead time, confidence calibration |
 | Later | Curator agent for the account list; MCP server, more communities |
 

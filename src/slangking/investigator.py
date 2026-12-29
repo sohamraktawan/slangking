@@ -15,7 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from pydantic import BaseModel
 
-from slangking import bluesky_tools, db
+from slangking import bluesky_tools, db, lifecycle
 from slangking.agent_loop import Models, build_agent_loop, run_loop, save_trace, tool_call_log
 from slangking.budget import BudgetGuard
 from slangking.checklists import Checklist, answer_model, fields_of, render
@@ -103,6 +103,8 @@ def investigate(
     db.save_checklist_run(conn, "investigator", term, day, checklist, probe.signals,
                           verdict.model_dump(), models.name)  # fmt: skip
     db.set_status(conn, term, verdict.verdict, verdict.reason, day, recheck)  # status = verdict
+    if verdict.verdict == "rising":  # the Lifecycle Manager follows it from now on
+        lifecycle.join(conn, term, day)
     return verdict
 
 
@@ -123,7 +125,8 @@ def first_message(conn: sqlite3.Connection, term: str, day: date, s: Settings) -
             f"({earlier['kind']}). {earlier['reason']}"
         )
     lines.append(
-        f"Budget: {s.investigator_posts_per_term} sampled posts, 1 web search, at most "
+        f"Budget: {s.investigator_posts_per_term} sampled posts, a few web searches (shared "
+        f"with the Decoder), at most "
         f"{s.investigator_max_rounds} turns. Tools look back at most {s.history_max_days} days."
     )
     return "\n".join(lines)

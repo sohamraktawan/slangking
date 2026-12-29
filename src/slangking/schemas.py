@@ -58,6 +58,26 @@ class RisingVerdict(BaseModel):
     )
 
 
+class LifecycleVerdict(BaseModel):
+    """The Lifecycle Manager's answer: where is this watched term in its lifecycle?
+
+    The answer tool is generated from its checklist (lifecycle.py: verdict_model): one field
+    per checklist item, `other`, then these fields."""
+
+    verdict: Literal["still_rising", "peaking", "took_off", "dead", "false_alarm"] = Field(
+        description="still_rising: still spreading. peaking: big, but growth is stalling (keep"
+        " watching). took_off: most people know it now (a success). dead: it really spread,"
+        " then faded away. false_alarm: over its whole history it never really rose."
+    )
+    reason: str = Field(description="2-3 sentences naming the numbers your verdict rests on.")
+    confidence: float = Field(ge=0, le=1, description="0-1: how sure you are.")
+    next_check_in_days: int = Field(
+        default=3, ge=1, le=14,
+        description="For still_rising and peaking: when to look again (1-14 days; sooner if"
+        " it moves fast).",
+    )  # fmt: skip
+
+
 class Example(BaseModel):
     """An example sentence the Decoder writes itself, so no real post is published."""
 

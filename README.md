@@ -125,6 +125,41 @@ The word list in `config/blocklist.txt` is the English list from
 [LDNOOBW](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words)
 (CC-BY-4.0).
 
+## Lifecycle Manager (daemon)
+
+Every word marked rising joins a **watchlist**. The Lifecycle Manager re-checks the due words
+once a day and decides: still rising, peaking, **took off** (went mainstream: a success, with
+lead time), **dead** or a **false alarm**. The last three leave the list. Everything that happens
+is saved as feedback for the Improver (the next stage); a word that leaves gets its whole
+lifecycle in one report.
+
+```bash
+uv run slangking lifecycle daemon        # runs forever: one pass a day from LIFECYCLE_HOUR
+uv run slangking lifecycle run           # one pass now, printing every step
+uv run slangking watchlist               # what it is watching, and what left
+uv run slangking feedback --full         # what the Improver will read
+```
+
+To keep the daemon running on macOS, save this as
+`~/Library/LaunchAgents/com.slangking.lifecycle.plist` (fix the two paths), then run
+`launchctl load ~/Library/LaunchAgents/com.slangking.lifecycle.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.slangking.lifecycle</string>
+  <key>WorkingDirectory</key><string>/path/to/slangking</string>
+  <key>ProgramArguments</key>
+  <array><string>/path/to/uv</string><string>run</string><string>slangking</string>
+         <string>lifecycle</string><string>daemon</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/tmp/slangking-lifecycle.log</string>
+  <key>StandardErrorPath</key><string>/tmp/slangking-lifecycle.log</string>
+</dict></plist>
+```
+
 ## Web page
 
 ```bash
@@ -191,7 +226,7 @@ Real posts are personal data, so the repo and the pipeline keep them to a minimu
 | 2 | Scout + safety filter | ✅ |
 | 3 | Investigator agent: rising / too early / not rising | ✅ |
 | 4 | FastAPI + web page | ✅ |
-| 5 | Decoder agent + publish | ✅ on mock data; next: Lifecycle Manager, Website Manager, Improver |
+| 5 | Decoder agent + publish, Lifecycle Manager | ✅ Decoder and publish; ✅ Lifecycle Manager (daemon + Improver feedback); next: Improver, Website Manager |
 | 6 | Evals and confidence calibration, real numbers in this README | planned |
 | 7 | Curator agent that manages the account list (human approval first) | planned |
 | 8 | MCP server, more communities, memes | later |

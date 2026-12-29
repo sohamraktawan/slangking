@@ -1,5 +1,6 @@
 """Command-line interface: `uv run slangking --help`."""
 
+import json
 import sqlite3
 import threading
 import time
@@ -19,12 +20,16 @@ from slangking.decoder import decode as run_decoder
 from slangking.graph import Context, build_graph
 from slangking.investigator import investigate as run_investigator
 from slangking.investigator_tools import SIGNAL_SOURCES as INVESTIGATOR_SIGNALS
+from slangking.lifecycle import check as lifecycle_check
+from slangking.lifecycle import daemon as run_daemon
+from slangking.lifecycle import run_due
+from slangking.lifecycle_tools import WATCH_SIGNALS
 from slangking.llm import get_chat_model
 from slangking.lookups import Lookups, load_domains, make_lookups
 from slangking.privacy import purge_raw as purge_raw_data
 from slangking.privacy import raw_data_counts
 from slangking.safety import load_blocklist
-from slangking.schemas import RisingVerdict, ScoutTermHead, ScoutVerdict
+from slangking.schemas import LifecycleVerdict, RisingVerdict, ScoutTermHead, ScoutVerdict
 from slangking.scout import run_scout, same_term
 from slangking.scout_signals import SIGNAL_SOURCES as SCOUT_SIGNALS
 from slangking.sources.bluesky import BlueskySource
@@ -97,6 +102,100 @@ def collect(day: DayOpt = None) -> None:
     typer.echo(f"Collected {d} ({mode}):")
     for r in results:
         typer.echo(f"  {r.community:<20} read {r.posts_read:>4}   new {r.new_posts:>4}")
+
+
+lifecycle_app = typer.Typer(help="Lifecycle Manager: re-checks watched (rising) terms.")
+app.add_typer(lifecycle_app, name="lifecycle")
+
+
+@lifecycle_app.command("run")
+def lifecycle_run(day: DayOpt = None) -> None:
+    """One pass: check every watched term that is due today, printing every step."""
+    _lifecycle_pass(get_settings(), _day(day), verbose=True)
+
+
+@lifecycle_app.command("daemon")
+def lifecycle_daemon() -> None:
+    """Run forever: once a day (from LIFECYCLE_HOUR) check the watched terms that are due.
+    Stop with Ctrl-C."""
+    settings = get_settings()
+    _lifecycle_checklist(settings)  # a bad checklist stops it now, not at the first pass
+    typer.echo(f"Lifecycle daemon started: one pass a day from {settings.lifecycle_hour}:00.")
+    try:
+        run_daemon(lambda d: _lifecycle_pass(settings, d, verbose=False), settings.lifecycle_hour)
+    except KeyboardInterrupt:
+        typer.echo("Lifecycle daemon stopped.")
+
+
+@app.command("watchlist")
+def show_watchlist() -> None:
+    """The Lifecycle Manager's watchlist: every term watched, and how it is doing."""
+    conn = db.connect(get_settings().database)
+    rows = db.watchlist(conn)
+    conn.close()
+    if not rows:
+        typer.echo("The watchlist is empty (terms join when they are marked rising).")
+    for r in rows:
+        if r["status"] == "watching":
+            state = f"watching, next check {r['next_check_on']}"
+        else:
+            state = f"left {r['left_on']}: {r['outcome']}"
+        typer.echo(f"  {r['term']:<24} since {r['added_on']}  last: {r['last_verdict'] or '-':<13}"
+                   f" {state}")  # fmt: skip
+
+
+@app.command("feedback")
+def show_feedback(
+    term: Annotated[str | None, typer.Option(help="Only this term.")] = None,
+    full: Annotated[bool, typer.Option("--full", help="Print each report as JSON.")] = False,
+) -> None:
+    """What the Improver will read: everything that happened to the watchlist."""
+    conn = db.connect(get_settings().database)
+    rows = db.feedback(conn, term.lower() if term else None)
+    conn.close()
+    if not rows:
+        typer.echo("No feedback yet.")
+    for r in rows:
+        line = f"  {r['day']}  {r['kind']:<8} {r['term']:<24} {r['verdict']}"
+        if r["kind"] == "left":
+            rep = r["report"]
+            line += f"  (watched {rep['watched']['days']} days"
+            line += f", lead time {rep['lead_time_days']} days)" if "lead_time_days" in rep else ")"
+        typer.echo(line)
+        if full:
+            typer.echo(json.dumps(r["report"], indent=2))
+
+
+def _lifecycle_pass(settings: Settings, d: date, verbose: bool) -> dict[str, str]:
+    """Check the watched terms due on `d`, and print what happened."""
+    conn = db.connect(settings.database)
+    lock = threading.Lock()
+    x, bluesky = _sources(settings, conn)
+    lookups, models = _lookups(settings, conn, lock), _models(settings)
+    checklist, blocklist = _lifecycle_checklist(settings), load_blocklist(settings.blocklist_path)
+    before = db.last_llm_call_id(conn)
+
+    def check_one(term: str):
+        if verbose:
+            typer.echo(f"\n=== {term}")
+        step = _print_step if verbose else None
+        return lifecycle_check(conn, term, d, models, x, bluesky, lookups, lock, settings,
+                               blocklist, checklist, on_step=step)  # fmt: skip
+
+    out = run_due(conn, d, check_one, settings.max_lifecycle_checks_per_day)
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    typer.echo(f"[{stamp}] Lifecycle pass for {d}: {len(out)} checked")
+    for term, verdict in out.items():
+        typer.echo(f"    {term:<24} {verdict}")
+    _print_llm_usage(conn, before)
+    conn.close()
+    return out
+
+
+def _lifecycle_checklist(settings: Settings) -> Checklist:
+    reserved = {"other", *LifecycleVerdict.model_fields}
+    return load_checklist(settings.lifecycle_checklist, settings.knobs_path, "lifecycle",
+                          {**INVESTIGATOR_SIGNALS, **WATCH_SIGNALS}, reserved)  # fmt: skip
 
 
 @app.command()

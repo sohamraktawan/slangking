@@ -6,7 +6,7 @@ is mostly a driver swap. Each stage adds its own tables to SCHEMA.
 
 import json
 import sqlite3
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from slangking.sources.base import Post
@@ -179,6 +179,44 @@ CREATE TABLE IF NOT EXISTS agent_trace (
 );
 
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
+-- The Lifecycle Manager's watchlist: every term marked rising joins it, and leaves when it
+-- took off (went mainstream), died, or turned out to be a false alarm.
+CREATE TABLE IF NOT EXISTS watchlist (
+    term           TEXT PRIMARY KEY,
+    added_on       TEXT NOT NULL,
+    status         TEXT NOT NULL,  -- watching | left
+    next_check_on  TEXT,           -- watching: when the Lifecycle Manager looks again
+    outcome        TEXT,           -- left: took_off | dead | false_alarm
+    left_on        TEXT
+);
+
+-- One row per lifecycle check of a watched term.
+CREATE TABLE IF NOT EXISTS lifecycle_checks (
+    id            INTEGER PRIMARY KEY,
+    term          TEXT    NOT NULL,
+    day           TEXT    NOT NULL,
+    verdict       TEXT    NOT NULL,  -- still_rising | peaking | took_off | dead | false_alarm
+    reason        TEXT    NOT NULL,
+    confidence    REAL    NOT NULL,
+    signals       TEXT    NOT NULL,  -- JSON: the numbers its tools measured (no handles)
+    next_check_on TEXT,
+    tool_rounds   INTEGER NOT NULL,
+    model         TEXT    NOT NULL,
+    created_at    TEXT    NOT NULL
+);
+
+-- The Improver's inbox: everything that happens to the watchlist. kind = joined | changed
+-- (verdict differs from the last one) | left (the report holds the whole lifecycle).
+CREATE TABLE IF NOT EXISTS lifecycle_feedback (
+    id          INTEGER PRIMARY KEY,
+    term        TEXT    NOT NULL,
+    day         TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,
+    verdict     TEXT    NOT NULL,
+    report      TEXT    NOT NULL,  -- JSON
+    created_at  TEXT    NOT NULL
+);
+
 -- Every web search an agent asked for: paid, cached (free) or refused (over the per-term
 -- cap). Refused rows are for review: did the agents need more searches?
 CREATE TABLE IF NOT EXISTS web_searches (
@@ -210,7 +248,9 @@ def connect(path: Path | str) -> sqlite3.Connection:
     # those threads use this connection, but only one at a time: the agents' tools
     # share one lock (see agent_loop.py). Python's sqlite3 connection is not safe for
     # truly simultaneous use, even when the SQLite library itself is thread-safe.
-    conn = sqlite3.connect(path, check_same_thread=False)
+    # timeout: wait up to 30 s for another process's write (the lifecycle daemon and a daily
+    # run can use the same file) instead of failing with "database is locked".
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
     conn.row_factory = sqlite3.Row  # rows behave like dicts: row["model"]
     conn.execute("PRAGMA foreign_keys = ON")
     init_db(conn)
@@ -499,7 +539,8 @@ def due_rechecks(conn: sqlite3.Connection, day: date) -> list[str]:
 
 def remove_term(conn: sqlite3.Connection, term: str) -> None:
     """Take an unsafe term out of every public table (it stays only in safety_checks)."""
-    for table in ("term_posts", "investigations", "decodings", "publications", "terms"):
+    for table in ("term_posts", "investigations", "decodings", "publications", "terms",
+                  "watchlist", "lifecycle_checks", "lifecycle_feedback"):  # fmt: skip
         conn.execute(f"DELETE FROM {table} WHERE term = ?", (term,))  # noqa: S608 (fixed names)
     conn.commit()
 
@@ -734,3 +775,120 @@ def refused_web_searches(conn: sqlite3.Connection, day: date) -> list[dict]:
         (day.isoformat(),),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+# --- Lifecycle Manager ------------------------------------------------------------------------
+
+
+def add_to_watchlist(conn: sqlite3.Connection, term: str, day: date) -> bool:
+    """Start watching a term (first check tomorrow). False if it was already on the list."""
+    added = conn.execute(
+        "INSERT OR IGNORE INTO watchlist (term, added_on, status, next_check_on)"
+        " VALUES (?, ?, 'watching', ?)",
+        (term, day.isoformat(), (day + timedelta(days=1)).isoformat()),
+    ).rowcount
+    conn.commit()
+    return added == 1
+
+
+def unwatched_rising(conn: sqlite3.Connection) -> list[str]:
+    """Rising or published terms that never joined the watchlist (e.g. from before it)."""
+    rows = conn.execute(
+        "SELECT term FROM terms WHERE status IN ('rising', 'published')"
+        " AND term NOT IN (SELECT term FROM watchlist) ORDER BY term"
+    )
+    return [r[0] for r in rows]
+
+
+def due_watchlist(conn: sqlite3.Connection, day: date) -> list[str]:
+    """Watched terms whose next check has come, longest waiting first."""
+    rows = conn.execute(
+        "SELECT term FROM watchlist WHERE status = 'watching' AND next_check_on <= ?"
+        " ORDER BY next_check_on, term",
+        (day.isoformat(),),
+    )
+    return [r[0] for r in rows]
+
+
+def watch_row(conn: sqlite3.Connection, term: str) -> dict | None:
+    row = conn.execute("SELECT * FROM watchlist WHERE term = ?", (term,)).fetchone()
+    return dict(row) if row else None
+
+
+def watchlist(conn: sqlite3.Connection) -> list[dict]:
+    """Every term ever watched, with its latest check (watching first)."""
+    rows = conn.execute(
+        "SELECT w.*, c.verdict AS last_verdict, c.day AS last_check FROM watchlist w"
+        " LEFT JOIN lifecycle_checks c ON c.id ="
+        " (SELECT MAX(id) FROM lifecycle_checks WHERE term = w.term)"
+        " ORDER BY w.status DESC, w.added_on, w.term"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_next_check(conn: sqlite3.Connection, term: str, day: date) -> None:
+    conn.execute("UPDATE watchlist SET next_check_on = ? WHERE term = ?", (day.isoformat(), term))
+    conn.commit()
+
+
+def leave_watchlist(conn: sqlite3.Connection, term: str, outcome: str, day: date) -> None:
+    conn.execute(
+        "UPDATE watchlist SET status = 'left', outcome = ?, left_on = ?, next_check_on = NULL"
+        " WHERE term = ?",
+        (outcome, day.isoformat(), term),
+    )
+    conn.commit()
+
+
+def save_lifecycle_check(conn: sqlite3.Connection, **row) -> None:
+    nxt = row["next_check_on"]
+    row = {**row, "day": row["day"].isoformat(), "signals": json.dumps(row["signals"]),
+           "next_check_on": nxt.isoformat() if nxt else None}  # fmt: skip
+    conn.execute(
+        "INSERT INTO lifecycle_checks (term, day, verdict, reason, confidence, signals,"
+        " next_check_on, tool_rounds, model, created_at) VALUES (:term, :day, :verdict,"
+        " :reason, :confidence, :signals, :next_check_on, :tool_rounds, :model, :created_at)",
+        row,
+    )
+    conn.commit()
+
+
+def lifecycle_checks_for(conn: sqlite3.Connection, term: str) -> list[dict]:
+    """Every lifecycle check of a term, oldest first."""
+    rows = conn.execute(
+        "SELECT * FROM lifecycle_checks WHERE term = ? ORDER BY id", (term,)
+    ).fetchall()
+    return [{**dict(r), "signals": json.loads(r["signals"])} for r in rows]
+
+
+def investigations_for(conn: sqlite3.Connection, term: str) -> list[dict]:
+    """Every investigation of a term, oldest first."""
+    rows = conn.execute("SELECT * FROM investigations WHERE term = ? ORDER BY id", (term,))
+    return [{**dict(r), "signals": json.loads(r["signals"])} for r in rows.fetchall()]
+
+
+def publication_days(conn: sqlite3.Connection, term: str) -> list[str]:
+    rows = conn.execute("SELECT DISTINCT day FROM publications WHERE term = ? ORDER BY day",
+                        (term,))  # fmt: skip
+    return [r[0] for r in rows]
+
+
+def save_feedback(
+    conn: sqlite3.Connection, term: str, day: date, kind: str, verdict: str, report: dict
+) -> None:
+    conn.execute(
+        "INSERT INTO lifecycle_feedback (term, day, kind, verdict, report, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (term, day.isoformat(), kind, verdict, json.dumps(report),
+         datetime.now(UTC).isoformat()),
+    )  # fmt: skip
+    conn.commit()
+
+
+def feedback(conn: sqlite3.Connection, term: str | None = None) -> list[dict]:
+    """The Improver's inbox, oldest first (optionally for one term)."""
+    sql, params = "SELECT * FROM lifecycle_feedback", ()
+    if term is not None:
+        sql, params = sql + " WHERE term = ?", (term,)
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [{**dict(r), "report": json.loads(r["report"])} for r in rows]

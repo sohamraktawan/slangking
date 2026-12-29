@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     decoder_posts_per_term: int = Field(default=40, ge=1)
     decoder_max_rounds: int = Field(default=5, ge=1)
 
+    # --- Lifecycle Manager: re-checks watched (rising) terms, once a day ---
+    lifecycle_checklist: Path = Path("config/checklists/lifecycle_v1.yaml")
+    max_lifecycle_checks_per_day: int = Field(default=10, ge=0)  # bounds daily LLM cost
+    lifecycle_posts_per_term: int = Field(default=60, ge=1)  # like the Investigator's
+    lifecycle_max_rounds: int = Field(default=4, ge=1)
+    lifecycle_hour: int = Field(default=6, ge=0, le=23)  # daemon: run each day from this hour
+
     # --- Lookups (web search, Wikipedia/Wikidata, arXiv) ---
     lookups: Literal["mock", "live"] = "mock"  # live web search is paid (~$0.01 each)
     lookup_cache_days: int = Field(default=7, ge=-1)  # -1 = no cache

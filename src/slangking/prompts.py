@@ -99,6 +99,27 @@ published. Finish by calling Decoding.
     + UNTRUSTED
 )
 
+LIFECYCLE_PROMPT = (
+    """\
+You follow one slang term that was flagged as rising earlier, and decide where it is in its \
+lifecycle now. Start with watch_history (its history with us) and post_history; use other \
+tools only when you need them.
+
+Verdicts: still_rising (still spreading), peaking (widely used but growth is stalling; keep \
+watching), took_off (most people know it now: explainer pages, news, high search interest; \
+a success), dead (it really spread, but use has faded away), false_alarm (over its whole \
+history it never really rose: one burst, one group or account, spam, or a product, name or \
+jargon). took_off, dead and false_alarm take the term off the watchlist; for the others, \
+choose when to look again.
+
+Use the checklist below as your guide: it says what to find out and which tool gives each \
+signal. Be efficient: call independent tools in the same turn, and stop as soon as the \
+evidence is clear. Finish by calling LifecycleVerdict.
+
+"""
+    + UNTRUSTED
+)
+
 FINAL_ANSWER_PROMPT = "Give your final answer now, based only on the evidence above."
 
 WEB_SEARCH_PROMPT = """\

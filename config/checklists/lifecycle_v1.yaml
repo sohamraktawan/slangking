@@ -1,0 +1,39 @@
+# Lifecycle Manager checklist v1. Same format as the other checklists. It is answered each
+# time the Lifecycle Manager re-checks a watched term (a term marked rising earlier).
+# Signals come from its tools (the Investigator's, plus watch_history); the agent decides.
+version: lifecycle_v1
+items:
+  - name: still_growing
+    question: "Is use still growing?"
+    signal: growth_ratio
+    knob: min_growth_ratio
+    guide: "this week >= {min_growth_ratio}x last week = still growing"
+  - name: past_peak
+    question: "Has use fallen well below its best week?"
+    signal: share_of_peak
+    knob: fading_share_of_peak
+    guide: "below {fading_share_of_peak} of the best week = fading"
+  - name: still_spreading
+    question: "Are new accounts still starting to use it?"
+    signal: new_accounts_this_week
+    knob: min_new_accounts
+    guide: "usually at least {min_new_accounts} new accounts this week"
+  - name: concentration
+    question: "Is it mostly one account or one group?"
+    signal: top_account_share
+    knob: max_top_share
+    guide: "over {max_top_share} from the top account = concentrated"
+  - name: active
+    question: "Is it still used on most days?"
+    signal: active_days
+    knob: min_active_days
+    guide: "usually on at least {min_active_days} days of the last two weeks"
+  - name: gone_mainstream
+    question: "Do most people know it now (explainer pages, news, search interest)?"
+    signal: google_trends_score
+    knob: mainstream_trends
+    guide: "a score of {mainstream_trends}+ = mainstream"
+  - name: was_ever_rising
+    question: "Looking at its whole history, did it ever really spread beyond one burst, one group or one account?"
+  - name: meaning_stable
+    question: "Do people still use it with the same meaning?"
