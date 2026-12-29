@@ -15,7 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from pydantic import BaseModel
 
-from slangking import db
+from slangking import bluesky_tools, db
 from slangking.agent_loop import Models, build_agent_loop, run_loop, save_trace, tool_call_log
 from slangking.budget import BudgetGuard
 from slangking.checklists import Checklist, answer_model, fields_of, render
@@ -50,12 +50,18 @@ def investigate(
 ) -> BaseModel | None:
     """Investigate one term, save the verdict and its checklist, and set the term's status.
     None = no answer."""
-    probe = Probe(posts_left=settings.investigator_posts_per_term)
+    probe = Probe(posts_left=settings.investigator_posts_per_term, term=term)
+    if settings.bluesky_source == "live":  # real Bluesky: its own tools
+        tools = bluesky_tools.investigator_tools(
+            conn, bluesky, lookups, day, probe, settings.history_max_days, lock
+        )
+    else:
+        tools = make_tools(conn, x, bluesky, lookups, day, probe, settings.history_max_days, lock)
     system_prompt = INVESTIGATOR_PROMPT + "\n\n" + render(checklist)
     graph = build_agent_loop(
         conn,
         models,
-        make_tools(conn, x, bluesky, lookups, day, probe, settings.history_max_days, lock),
+        tools,
         verdict_model(checklist),
         lambda: probe.posts_left > 0,
         settings.investigator_max_rounds,

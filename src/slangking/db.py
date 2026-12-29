@@ -112,7 +112,9 @@ CREATE TABLE IF NOT EXISTS decodings (
     other_senses   TEXT    NOT NULL,  -- JSON list
     confidence     REAL    NOT NULL,  -- 0..1
     evidence_note  TEXT    NOT NULL,
-    example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id"
+    example_posts  TEXT    NOT NULL,  -- JSON list of "platform:id": the posts the examples
+                                      -- are based on (internal, never published)
+    examples       TEXT    NOT NULL DEFAULT '[]',  -- JSON list: sentences the Decoder wrote
     sources        TEXT    NOT NULL,  -- JSON list of web URLs (only ones a tool returned)
     posts_read     INTEGER NOT NULL,
     tool_rounds    INTEGER NOT NULL,
@@ -177,6 +179,18 @@ CREATE TABLE IF NOT EXISTS agent_trace (
 );
 
 -- Cache for paid or rate-limited lookups (web search, Wikipedia/Wikidata, arXiv). Not public.
+-- Every web search an agent asked for: paid, cached (free) or refused (over the per-term
+-- cap). Refused rows are for review: did the agents need more searches?
+CREATE TABLE IF NOT EXISTS web_searches (
+    id          INTEGER PRIMARY KEY,
+    term        TEXT    NOT NULL,  -- the term being investigated or decoded
+    day         TEXT    NOT NULL,
+    agent       TEXT    NOT NULL,
+    query       TEXT    NOT NULL,  -- what the agent searched for
+    outcome     TEXT    NOT NULL,  -- paid | cached | refused
+    created_at  TEXT    NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS lookup_cache (
     id          INTEGER PRIMARY KEY,
     kind        TEXT    NOT NULL,  -- web | entity | arxiv
@@ -206,6 +220,10 @@ def connect(path: Path | str) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     """Create any missing tables. Safe to run many times."""
     conn.executescript(SCHEMA)
+    # Columns added after a table first existed (CREATE TABLE IF NOT EXISTS won't add them).
+    columns = {r["name"] for r in conn.execute("PRAGMA table_info(decodings)")}
+    if "examples" not in columns:
+        conn.execute("ALTER TABLE decodings ADD COLUMN examples TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
 
 
@@ -519,14 +537,14 @@ def investigations_on(conn: sqlite3.Connection, day: date) -> list[dict]:
 
 def save_decoding(conn: sqlite3.Connection, **row) -> None:
     row = {**row, "day": row["day"].isoformat()}
-    for key in ("other_senses", "example_posts", "sources"):
+    for key in ("other_senses", "examples", "example_posts", "sources"):
         row[key] = json.dumps(row[key])
     conn.execute(
         "INSERT INTO decodings (term, day, meaning, usage, who_uses_it, other_senses,"
-        " confidence, evidence_note, example_posts, sources, posts_read, tool_rounds, model,"
-        " created_at) VALUES (:term, :day, :meaning, :usage, :who_uses_it, :other_senses,"
-        " :confidence, :evidence_note, :example_posts, :sources, :posts_read, :tool_rounds,"
-        " :model, :created_at)",
+        " confidence, evidence_note, examples, example_posts, sources, posts_read, tool_rounds,"
+        " model, created_at) VALUES (:term, :day, :meaning, :usage, :who_uses_it,"
+        " :other_senses, :confidence, :evidence_note, :examples, :example_posts, :sources,"
+        " :posts_read, :tool_rounds, :model, :created_at)",
         row,
     )
     conn.commit()
@@ -539,9 +557,8 @@ def latest_decoding(conn: sqlite3.Connection, term: str) -> dict | None:
     if row is None:
         return None
     item = dict(row)
-    for key in ("other_senses", "example_posts", "sources"):
+    for key in ("other_senses", "examples", "example_posts", "sources"):
         item[key] = json.loads(item[key])
-    item["examples"] = post_texts(conn, item["example_posts"])
     return item
 
 
@@ -690,14 +707,30 @@ def save_lookup(conn: sqlite3.Connection, kind: str, query: str, day: date, resu
     conn.commit()
 
 
-def post_texts(conn: sqlite3.Connection, keys: list[str]) -> list[str]:
-    """Post texts for "platform:id" keys, skipping missing posts and repeated texts."""
-    texts: list[str] = []
-    for key in keys:
-        platform, post_id = key.split(":", 1)
-        row = conn.execute(
-            "SELECT text FROM posts WHERE platform = ? AND id = ?", (platform, post_id)
-        ).fetchone()
-        if row and row["text"] not in texts:
-            texts.append(row["text"])
-    return texts
+def log_web_search(
+    conn: sqlite3.Connection, term: str, day: date, agent: str, query: str, outcome: str
+) -> None:
+    conn.execute(
+        "INSERT INTO web_searches (term, day, agent, query, outcome, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (term, day.isoformat(), agent, query, outcome, datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+
+
+def paid_web_searches(conn: sqlite3.Connection, term: str, day: date) -> int:
+    """Paid web searches for `term` on `day`, by all agents together."""
+    return conn.execute(
+        "SELECT COUNT(*) FROM web_searches WHERE term = ? AND day = ? AND outcome = 'paid'",
+        (term, day.isoformat()),
+    ).fetchone()[0]
+
+
+def refused_web_searches(conn: sqlite3.Connection, day: date) -> list[dict]:
+    """Searches refused on `day` because the term's cap was reached (for review)."""
+    rows = conn.execute(
+        "SELECT term, agent, query FROM web_searches WHERE day = ? AND outcome = 'refused'"
+        " ORDER BY id",
+        (day.isoformat(),),
+    ).fetchall()
+    return [dict(r) for r in rows]

@@ -171,7 +171,7 @@ async function toggleDetail(node, term) {
   if (d.other_senses.length) {
     section(box, "Other meanings people use", ...d.other_senses.map((m) => el("p", "meta", `• ${m}`)));
   }
-  if (d.examples.length) section(box, "Example posts", ...d.examples.map((x) => el("p", "example", x)));
+  if (d.examples.length) section(box, "Examples (written by SlangKing from real posts)", ...d.examples.map((x) => el("p", "example", x)));
 
   const inv = d.investigation;
   section(box, "Why it's rising",

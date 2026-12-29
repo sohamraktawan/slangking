@@ -226,9 +226,10 @@ class Lookups:
     """All lookups in one place, cached in `lookup_cache` for `cache_days`."""
 
     def __init__(self, conn, web, entities, arxiv, cache_days: int, db_lock: threading.Lock,
-                 trends=None):  # fmt: skip
+                 trends=None, web_searches_per_term: int = 3):  # fmt: skip
         self.conn, self.web_client, self.entities, self.arxiv_client = conn, web, entities, arxiv
         self.cache_days, self.db_lock = cache_days, db_lock
+        self.web_searches_per_term = web_searches_per_term
         self.trends_client = trends or LiveTrends()
 
     def web(self, term: str, day: date) -> WebResult:
@@ -238,6 +239,27 @@ class Lookups:
 
         data, usage = self._cached("web", term, day, fetch)
         return WebResult([WebPage(**p) for p in data["pages"]], data["note"], usage)
+
+    def capped_web(self, term: str, query: str, day: date, agent: str) -> WebResult | None:
+        """The agents' web search: `query` while working on `term`. A cache hit is free.
+        Paid searches are capped per term and day, for all agents together (a cost cap,
+        not a decision rule). Over the cap: None, and the request is logged for review."""
+        with self.db_lock:
+            hit = db.cached_lookup(self.conn, "web", query, day, self.cache_days)
+            if hit is not None:
+                db.log_web_search(self.conn, term, day, agent, query, "cached")
+                return WebResult([WebPage(**p) for p in hit["pages"]], hit["note"], Usage())
+            if db.paid_web_searches(self.conn, term, day) >= self.web_searches_per_term:
+                db.log_web_search(self.conn, term, day, agent, query, "refused")
+                return None
+            # Counted before the call, in the same lock: two parallel calls can't both
+            # take the last search.
+            db.log_web_search(self.conn, term, day, agent, query, "paid")
+        r = self.web_client.search(query, day)  # network call: outside the lock
+        result = {"pages": [p.model_dump() for p in r.pages], "note": r.note}
+        with self.db_lock:
+            db.save_lookup(self.conn, "web", query, day, result)
+        return r
 
     def entity(self, term: str, day: date) -> tuple[list[dict], Usage]:
         return self._cached("entity", term, day, lambda: self.entities.lookup(term))
@@ -269,12 +291,14 @@ def make_lookups(
     max_searches: int,
     cache_days: int,
     db_lock: threading.Lock,
+    web_searches_per_term: int = 3,
 ) -> Lookups:
     if mode == "mock":
         return Lookups(conn, MockWeb(), MockEntities(), MockArxiv(), cache_days, db_lock,
-                       MockTrends())  # fmt: skip
+                       MockTrends(), web_searches_per_term)  # fmt: skip
     live_web = LiveWeb(web_llm, web_domains, max_searches)
-    return Lookups(conn, live_web, LiveEntities(), LiveArxiv(), cache_days, db_lock)
+    return Lookups(conn, live_web, LiveEntities(), LiveArxiv(), cache_days, db_lock,
+                   web_searches_per_term=web_searches_per_term)  # fmt: skip
 
 
 def load_domains(path: Path) -> list[str]:

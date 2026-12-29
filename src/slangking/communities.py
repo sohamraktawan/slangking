@@ -10,7 +10,7 @@ class Community(BaseModel):
     name: str
     x_accounts: list[str] = []
     x_queries: list[str] = []
-    bluesky_queries: list[str] = []
+    bluesky_accounts: list[str] = []
     daily_post_budget: int = Field(gt=0)
 
 

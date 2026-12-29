@@ -16,10 +16,11 @@ from langchain_core.language_models import BaseChatModel
 
 from slangking import db
 from slangking.llm import ask_structured
-from slangking.prompts import SAFETY_PROMPT
+from slangking.prompts import SAFETY_PROMPT, quote_post
 from slangking.schemas import SafetyOutput
 from slangking.scout import Candidate, normalize
 
+HIDDEN = "(hidden: matched the word list)"  # what public_text returns for a word-list hit
 EXAMPLES_PER_TERM = 2  # example posts shown to the LLM per term (context costs tokens)
 
 
@@ -86,16 +87,17 @@ def public_text(text: str, handles: set[str], blocklist: re.Pattern) -> str:
     for h in handles:
         text = re.sub(rf"\b{re.escape(h)}\b", "someone", text, flags=re.I)
     if blocklist.search(text):
-        return "(hidden: matched the word list)"
+        return HIDDEN
     return text
 
 
 def _ask_llm(conn, llm, model, candidates, blocklist) -> dict | None:
     lines = []
-    for c in candidates:
+    for c in candidates:  # one block per term; post text only inside <post> tags
         examples = [p["text"] for p in c.posts if not blocklist.search(p["text"])]
-        shown = " | ".join(examples[:EXAMPLES_PER_TERM])
-        lines.append(f"- {c.term}  (examples: {shown})")
+        shown = " ".join(quote_post(t) for t in examples[:EXAMPLES_PER_TERM])
+        term = " ".join(c.term.split())  # the term comes from posts too: keep it on one line
+        lines.append(f'- term: "{term}"\n  example posts: {shown}')
     reply = ask_structured(llm, SafetyOutput, SAFETY_PROMPT, "Terms:\n" + "\n".join(lines))
     db.log_llm_call(
         conn,

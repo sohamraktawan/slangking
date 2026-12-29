@@ -1,12 +1,18 @@
 """Collector (plain code, no LLM): once a day, read posts for every community and store them."""
 
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import date
 
+import httpx
+
 from slangking import db
 from slangking.budget import BudgetGuard
 from slangking.communities import Community
+from slangking.sources.base import SearchRefused
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,7 +44,7 @@ def _collect_one(
     calls = (
         [(x.user_posts, handle) for handle in c.x_accounts]
         + [(x.search, query) for query in c.x_queries]
-        + [(bluesky.search, query) for query in c.bluesky_queries]
+        + [(bluesky.user_posts, handle) for handle in c.bluesky_accounts]
     )
     if not calls:
         return result
@@ -47,10 +53,14 @@ def _collect_one(
         return result
 
     for fetch, arg in calls:
-        posts = fetch(arg, per_call, day, c.name)
+        try:
+            posts = fetch(arg, per_call, day, c.name)
+        except (httpx.HTTPError, SearchRefused) as e:  # one failed call must not stop the day
+            log.warning("skipped %s %r: %s", c.name, arg, e)
+            continue
         result.posts_read += len(posts)
         # Timelines of our curated accounts are labelled "@handle": we read ~equal numbers
         # of posts from each, so they are oversampled compared with searched posts.
-        label = f"@{arg}" if fetch == x.user_posts else arg
+        label = f"@{arg}" if fetch in (x.user_posts, bluesky.user_posts) else arg
         result.new_posts += db.save_posts(conn, posts, day, c.name, label)
     return result

@@ -8,6 +8,36 @@ from pydantic import BaseModel
 Platform = Literal["x", "bluesky"]
 
 
+# A post asks what a term means if it contains one of these phrases. One definition for the
+# Scout, both agents and every source.
+QUESTION_PHRASES = (
+    "what does",
+    "what's a",
+    "what is a",
+    "meaning of",
+    "why is everyone saying",
+    "who started saying",
+)
+
+
+def is_question(text: str) -> bool:
+    """'what does "context goblin" mean?' -> True; 'I'm a context goblin' -> False."""
+    text = text.lower()
+    return any(phrase in text for phrase in QUESTION_PHRASES)
+
+
+def post_key(platform: str, post_id: str) -> str:
+    """The short id agents see and copy, e.g. 'x:abc123'. Bluesky ids are long at:// URIs
+    (at://did:plc:.../app.bsky.feed.post/3lxyz...): the last part is unique enough for us."""
+    if post_id.startswith("at://"):
+        post_id = post_id.rsplit("/", 1)[-1]
+    return f"{platform}:{post_id}"
+
+
+class SearchRefused(RuntimeError):
+    """The platform refused a call without a login (e.g. Bluesky search answering 403)."""
+
+
 class Post(BaseModel):
     platform: Platform
     id: str
@@ -32,6 +62,9 @@ class Source(Protocol):
     """Any class with these methods can be a source. Mock and real clients both fit."""
 
     platform: Platform
+    # Highest per-day count this source can report (None = exact). Bluesky counts by reading
+    # search pages, so busy days are capped and mean "at least this many".
+    count_cap: int | None
 
     def search(self, query: str, limit: int, day: date) -> list[Post]:
         """Up to `limit` posts matching `query`, posted on `day`."""

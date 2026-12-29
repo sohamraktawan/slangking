@@ -432,6 +432,8 @@ NOUNS = ("gradient", "tensor", "kernel", "token", "agent", "prompt", "vector", "
 
 
 class MockSource:
+    count_cap = None  # mock counts are exact
+
     def __init__(self, platform: Platform = "x"):
         self.platform = platform
         self.lag_days = 3 if platform == "bluesky" else 0  # slang reaches Bluesky later

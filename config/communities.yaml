@@ -1,8 +1,11 @@
 # Communities SlangKing reads every day. Adding a community = adding an entry here.
+# This file is in git, so it holds placeholders only: never real account handles (privacy).
+# For real runs, copy it to config/communities.local.yaml (gitignored) and set
+# COMMUNITIES_PATH=config/communities.local.yaml in .env.
 #
 # x_accounts:       handles whose recent posts we read (without the @)
 # x_queries:        X search queries (check syntax against your X API access level)
-# bluesky_queries:  Bluesky search queries
+# bluesky_accounts: Bluesky handles whose own posts we read (e.g. someone.bsky.social)
 # daily_post_budget: max posts read per day for this community, across all sources
 
 communities:
@@ -17,9 +20,11 @@ communities:
     x_queries:
       - '(LLM OR "language model" OR "AI agents") lang:en -is:retweet'
       - '(prompt OR evals OR benchmark) lang:en -is:retweet'
-    bluesky_queries:
-      - LLM
-      - AI agents
+    # Placeholders (the mock source accepts any handle). Real handles go in a local copy of
+    # this file that git ignores: config/communities.local.yaml, set COMMUNITIES_PATH to it.
+    bluesky_accounts:
+      - mock_bsky_researcher
+      - mock_bsky_memes
     daily_post_budget: 600
 
   general_confusion:

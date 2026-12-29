@@ -7,7 +7,8 @@ Investigator's verdict and the numbers behind it, and the web pages found.
 Safety rule: nothing public may contain a word from the word list. If the meaning (or any
 other public text) does, the term is blocked like the safety filter would: logged in
 `safety_checks` and removed from every public table. Dirty example posts and web pages are
-just left out.
+just left out. No real post is published: examples are sentences the Decoder wrote (based
+on posts it read, checked not to copy them), so no author can be found by searching them.
 
 Later the Lifecycle Manager will add its own updates to these daily lists.
 """

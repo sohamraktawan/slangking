@@ -18,3 +18,16 @@ def test_connect_creates_missing_folder(tmp_path) -> None:
     path = tmp_path / "nested" / "slangking.db"
     db.connect(path).close()
     assert path.exists()
+
+
+def test_old_database_gets_the_examples_column(tmp_path) -> None:
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)  # a decodings table from before written examples
+    old.execute("CREATE TABLE decodings (id INTEGER PRIMARY KEY, term TEXT, example_posts TEXT)")
+    old.execute("INSERT INTO decodings (term, example_posts) VALUES ('t', '[]')")
+    old.commit()
+    old.close()
+    conn = db.connect(path)
+    assert conn.execute("SELECT examples FROM decodings").fetchone()[0] == "[]"

@@ -21,7 +21,7 @@ communities:
   ai_twitter:
     x_accounts: [...]        # curated list
     x_queries: [...]          # AI topic searches
-    bluesky_queries: [...]
+    bluesky_accounts: [...]   # curated list; Bluesky is read by account only
     daily_post_budget: 600
   general_confusion:
     x_queries:
@@ -92,7 +92,7 @@ In v1 the owner maintains the AI Twitter account list by hand. Later, a **Curato
 | `get_account` | Who uses it, and in what context (bio, recent posts)? |
 | `web_search` | Do pages explain it? |
 
-**Cost-aware agents:** per-term budgets (posts, tool rounds, one web search), a daily cap on investigations and decodings, and the final answer comes as a tool call (no extra LLM call).
+**Cost-aware agents:** per-term budgets (posts, tool rounds, up to 3 paid web searches shared by both agents, refusals logged for review), a daily cap on investigations and decodings, and the final answer comes as a tool call (no extra LLM call).
 
 ## Scoring (later, with the Lifecycle Manager)
 - **Growth:** usage this week vs last week

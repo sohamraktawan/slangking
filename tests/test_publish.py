@@ -43,3 +43,14 @@ def test_not_decoded_is_not_published() -> None:
     env = Env()
     db.save_candidate(env.conn, "vibe fork", "seen", DAY, [])
     assert publish_term(env.conn, "vibe fork", DAY, env.blocklist) == "not decoded"
+
+
+def test_no_real_post_is_published() -> None:
+    env = Env()
+    post = "@bob.example.com and ann both say context goblin"
+    seed_decoded(env.conn, "context goblin", DAY, example="i'm such a context goblin",
+                 post_text=post)  # fmt: skip
+    publish_term(env.conn, "context goblin", DAY, env.blocklist)
+    [snap] = db.published_on(env.conn, DAY)
+    assert snap["examples"] == ["i'm such a context goblin"]  # the written sentence only
+    assert "bob" not in str(snap)
